@@ -12,6 +12,7 @@
 #include <phosphor-logging/lg2.hpp>
 #include <sdbusplus/bus.hpp>
 
+#include <filesystem>
 #include <memory>
 #include <vector>
 
@@ -62,6 +63,16 @@ int main()
 
     try
     {
+        // The BMC manager installs its watch in the constructor.
+        std::error_code ec;
+        std::filesystem::create_directories(BMC_DUMP_PATH, ec);
+        if (ec)
+        {
+            lg2::error("Failed to create BMC dump directory: {PATH}: {ERROR}",
+                       "PATH", std::string(BMC_DUMP_PATH), "ERROR", ec.message());
+            elog<InternalFailure>();
+        }
+
         phosphor::dump::DumpManagerList dumpMgrList{};
         std::unique_ptr<phosphor::dump::bmc::Manager> bmcDumpMgr =
             std::make_unique<phosphor::dump::bmc::Manager>(
