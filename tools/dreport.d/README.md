@@ -9,13 +9,20 @@ failure cases, and it can also be run manually by running `dreport` or
 
 ## Dump Types
 
-The dump types are defined in [sample.conf](sample.conf):
+Collection profiles are selected by installed `pl_<type>.d` directories. Profile
+names start with a lowercase letter and contain up to 64 lowercase letters,
+digits or underscores. The standard profiles in [sample.conf](sample.conf) are:
 
 - core: Triggered by an application core dump
 - user: The type when manually called, such as from running `dreport`.
 - elog: Triggered when there are specific phosphor-logging event logs.
 - checkstop: Triggered on a specific type of host crash.
 - ramoops: Triggered when there is a kernel panic.
+
+Additional profiles can be installed without changing the engine. Missing or
+invalid profiles produce a summary-only archive; an installed empty profile is
+valid. Core and error-log profiles still prepare the PID and event-log identifier
+in the parent engine so every plugin receives the same exported values.
 
 ## Plugins
 

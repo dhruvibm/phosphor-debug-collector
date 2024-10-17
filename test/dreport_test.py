@@ -186,6 +186,41 @@ class DreportTest(unittest.TestCase):
         self.run_dreport()
         self.assertEqual(self.archive_members()["collection/payload"], b"payload")
 
+    def test_installed_custom_profile_runs_in_priority_order(self):
+        profile = self.profile("custom_1", 'printf first >> "$name_dir/order"\n')
+        self.script(profile / "E2later", 'printf second >> "$name_dir/order"\n')
+        self.run_dreport("--type", "custom_1")
+        self.assertEqual(self.archive_members()["collection/order"], b"firstsecond")
+
+    def test_empty_installed_profile_is_valid(self):
+        (self.share / "pl_empty.d").mkdir()
+        self.run_dreport("--type", "empty")
+        members = self.archive_members()
+        self.assertIn(b"Type:          empty", members["collection/summary.log"])
+        self.assertNotIn("collection/dreport.log", members)
+
+    def test_missing_profile_falls_back_to_summary(self):
+        self.run_dreport("--type", "missing")
+        members = self.archive_members()
+        self.assertIn(b"Type:          summary", members["collection/summary.log"])
+        self.assertNotIn("collection/payload", members)
+
+    def test_profile_path_traversal_cannot_run_plugin(self):
+        self.run_dreport("--type", "../../pl_user")
+        self.assertNotIn("collection/payload", self.archive_members())
+
+    def test_core_pid_preparation_reaches_all_plugins(self):
+        self.profile("core", 'printf "%s" "$pid" > "$name_dir/pid"\n')
+        self.run_dreport("--type", "core", "--path",
+                         "/var/lib/systemd/coredump/core.test.0.bootid.321.1000000")
+        self.assertEqual(self.archive_members()["collection/pid"], b"321")
+
+    def test_elog_preparation_reaches_all_plugins(self):
+        self.script(self.bin / "busctl", "printf 'as 1 \"_PID=456\"'\n")
+        self.profile("elog", 'printf "%s:%s" "$pid" "$elog_id" > "$name_dir/elog"\n')
+        self.run_dreport("--type", "elog", "--path", "/xyz/openbmc_project/logging/entry/99")
+        self.assertEqual(self.archive_members()["collection/elog"], b"456:99")
+
 
 if __name__ == "__main__":
     unittest.main()

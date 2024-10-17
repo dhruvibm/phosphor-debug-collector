@@ -18,8 +18,8 @@ Options:
         -i, —-id <id>         Dump identifier to associate with the archive.
                               Identifiers include numeric characters.
                               Default dump identifier is 0
-        -t, —-type <type>     Data collection type. Valid types are
-                              "user", "core", "elog".
+        -t, —-type <type>     Installed data collection profile.
+                              Profiles use pl_<type>.d plugin directories.
                               Default type is "user" initiated.
         -p, —-path <path>     Optional contents to be included in the archive.
                               Valid paths are absolute file path or d-bus path
@@ -120,10 +120,10 @@ function collect_data()
             #No data collection is required.
             return
             ;;
-        *) # unknown option
-            log_error "Skipping: Unknown dump type: $dump_type"
-            return
+        *)
+            # Additional installed profiles need no parent-side preparation.
             ;;
+
     esac
 
     plugin_path=$DREPORT_SOURCE/$PLUGIN$dump_type.d
@@ -136,7 +136,11 @@ function collect_data()
 
     #Executes plugins based on the type.
     for i in "$plugin_path"/* ; do
-        "$i"
+        # Empty profiles and non-executable files require no invocation.
+        [ -f "$i" ] && [ -x "$i" ] || continue
+        if ! "$i"; then
+            log_warning "Collection plugin failed: $i"
+        fi
     done
 }
 
@@ -221,13 +225,12 @@ function initialize()
         return "$RESOURCE_UNAVAILABLE"
     fi
 
-    #Type
-    if ! { [[ $dump_type = "$TYPE_USER" ]] || \
-            [[ $dump_type = "$TYPE_CORE" ]] || \
-            [[ $dump_type = "$TYPE_ELOG" ]] || \
-            [[ $dump_type = "$TYPE_RAMOOPS" ]] || \
-            [[ $dump_type = "$TYPE_CHECKSTOP" ]]; }; then
-        log_error "Invalid -type, Only summary log is available"
+    # Profiles are installed by the image. Accept only bounded identifiers,
+    # never a path supplied by the caller. Keep the summary-only fallback.
+    if [[ ! "$dump_type" =~ ^[a-z][a-z0-9_]{0,63}$ ]] || \
+        { [ "$dump_type" != "$SUMMARY_DUMP" ] && \
+          [ ! -d "$DREPORT_SOURCE/$PLUGIN$dump_type.d" ]; }; then
+        log_error "Unknown collection profile: $dump_type; collecting summary only"
         dump_type=$SUMMARY_DUMP
     fi
 
