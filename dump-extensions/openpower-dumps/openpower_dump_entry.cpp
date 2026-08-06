@@ -66,7 +66,8 @@ void Entry::serialize()
 
         const auto metadata = getMetadata();
         nlohmann::json json{{"version", OP_SERIALIZATION_VERSION},
-                            {"dumpId", id}};
+                            {"dumpId", id},
+                            {"pelid", pelid()}};
 
         if (metadata.systemImpact.has_value())
         {
@@ -135,6 +136,16 @@ void Entry::deserialize(const std::filesystem::path& dumpPath)
                 "OpenPOWER metadata ID {STORED_ID} does not match {DUMP_ID}",
                 "STORED_ID", storedId, "DUMP_ID", id);
             return;
+        }
+
+        pelid(json.value("pelid", uint32_t{0}));
+        if (!json.contains("pelid") && json.contains("errorLogId"))
+        {
+            const auto eid = json.at("errorLogId").get<uint64_t>();
+            if (eid <= UINT32_MAX)
+            {
+                pelid(static_cast<uint32_t>(eid));
+            }
         }
 
         EntryMetadata metadata;

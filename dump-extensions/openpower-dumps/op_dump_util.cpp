@@ -3,6 +3,8 @@
 #include "dump_manager.hpp"
 #include "dump_utils.hpp"
 
+#include <limits>
+
 #include <unistd.h>
 
 #include <com/ibm/Dump/Create/common.hpp>
@@ -216,6 +218,11 @@ openpower::dump::DumpParameters extractDumpParameters(
                        triggerTypeKey);
             throwInvalidArgument(triggerTypeKey, "INVALID_INPUT");
         }
+    }
+
+    if (eid && *eid > std::numeric_limits<uint32_t>::max())
+    {
+        throwInvalidArgument("ERROR_LOG_ID", "OUT_OF_RANGE");
     }
 
     return {dumpType,      vspString,

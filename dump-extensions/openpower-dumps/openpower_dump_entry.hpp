@@ -8,6 +8,7 @@
 #include <com/ibm/Dump/Entry/Hostboot/server.hpp>
 #include <com/ibm/Dump/Entry/Resource/server.hpp>
 #include <com/ibm/Dump/Entry/SBE/server.hpp>
+#include <org/open_power/Logging/PEL/PELID/server.hpp>
 #include <sdbusplus/bus.hpp>
 #include <sdbusplus/server/object.hpp>
 #include <xyz/openbmc_project/Dump/Entry/System/server.hpp>
@@ -36,7 +37,10 @@ struct EntryMetadata
 /** @class Entry
  *  @brief File-backed base entry for OpenPOWER dumps.
  */
-class Entry : public virtual phosphor::dump::Entry
+using PELIDIntf = sdbusplus::server::object_t<
+    sdbusplus::org::open_power::Logging::PEL::server::PELID>;
+
+class Entry : public virtual phosphor::dump::Entry, public PELIDIntf
 {
   public:
     Entry() = delete;
@@ -65,7 +69,8 @@ class Entry : public virtual phosphor::dump::Entry
           originatorTypes originatorType, phosphor::dump::Manager& parent) :
         phosphor::dump::Entry(bus, objPath.c_str(), dumpId, timeStamp, fileSize,
                               file, status, originatorId, originatorType,
-                              parent)
+                              parent),
+        PELIDIntf(bus, objPath.c_str(), PELIDIntf::action::defer_emit)
     {}
 
     /** @brief Construct a silently registered entry for restoration. */
@@ -74,7 +79,8 @@ class Entry : public virtual phosphor::dump::Entry
         phosphor::dump::Entry(bus, objPath.c_str(), dumpId, 0, 0,
                               std::filesystem::path(),
                               phosphor::dump::OperationStatus::InProgress,
-                              std::string(), originatorTypes::Internal, parent)
+                              std::string(), originatorTypes::Internal, parent),
+        PELIDIntf(bus, objPath.c_str(), PELIDIntf::action::defer_emit)
     {}
 
     /** @brief Delete the local dump and its D-Bus entry. */
@@ -154,16 +160,18 @@ class Entry : public virtual openpower::dump::Entry, public virtual SystemIntf
     Entry(sdbusplus::bus_t& bus, const std::string& objPath, uint32_t dumpId,
           uint64_t timeStamp, uint64_t fileSize,
           phosphor::dump::OperationStatus status, std::string originatorId,
-          originatorTypes originatorType, phosphor::dump::Manager& parent) :
+          originatorTypes originatorType, phosphor::dump::Manager& parent,
+          uint32_t eid = 0) :
         Entry(bus, objPath, dumpId, timeStamp, fileSize, status, originatorId,
-              originatorType, SystemImpact::Disruptive, std::string(), parent)
+              originatorType, SystemImpact::Disruptive, std::string(), parent, eid)
     {}
 
     Entry(sdbusplus::bus_t& bus, const std::string& objPath, uint32_t dumpId,
           uint64_t timeStamp, uint64_t fileSize,
           phosphor::dump::OperationStatus status, std::string originatorId,
           originatorTypes originatorType, SystemImpact impact,
-          std::string userChallengeValue, phosphor::dump::Manager& parent) :
+          std::string userChallengeValue, phosphor::dump::Manager& parent,
+          uint32_t eid = 0) :
         phosphor::dump::Entry(bus, objPath.c_str(), dumpId, timeStamp, fileSize,
                               std::filesystem::path(), status, originatorId,
                               originatorType, parent),
@@ -173,6 +181,7 @@ class Entry : public virtual openpower::dump::Entry, public virtual SystemIntf
         SystemIntf(bus, objPath.c_str(), SystemIntf::action::defer_emit)
     {
         sourceDumpId(INVALID_SOURCE_ID);
+        pelid(eid);
         systemImpact(impact);
         userChallenge(std::move(userChallengeValue));
         this->SystemIntf::emit_object_added();
@@ -240,7 +249,8 @@ class Entry : public virtual openpower::dump::Entry, public virtual ResourceIntf
           uint64_t timeStamp, uint64_t fileSize, std::string vspSelector,
           std::string userChallengeValue, std::string acfPathValue,
           phosphor::dump::OperationStatus status, std::string originatorId,
-          originatorTypes originatorType, phosphor::dump::Manager& parent) :
+          originatorTypes originatorType, phosphor::dump::Manager& parent,
+          uint32_t eid = 0) :
         phosphor::dump::Entry(bus, objPath.c_str(), dumpId, timeStamp, fileSize,
                               std::filesystem::path(), status, originatorId,
                               originatorType, parent),
@@ -250,6 +260,7 @@ class Entry : public virtual openpower::dump::Entry, public virtual ResourceIntf
         ResourceIntf(bus, objPath.c_str(), ResourceIntf::action::defer_emit)
     {
         sourceDumpId(INVALID_SOURCE_ID);
+        pelid(eid);
         vspString(std::move(vspSelector));
         userChallenge(std::move(userChallengeValue));
         acfPath(std::move(acfPathValue));
@@ -326,6 +337,7 @@ class Entry : public virtual openpower::dump::Entry, public virtual HostbootIntf
         HostbootIntf(bus, objPath.c_str(), HostbootIntf::action::defer_emit)
     {
         errorLogId(errorLogIdValue);
+        pelid(static_cast<uint32_t>(errorLogIdValue));
         this->HostbootIntf::emit_object_added();
     }
 
@@ -392,6 +404,7 @@ class Entry : public virtual openpower::dump::Entry, public virtual HardwareIntf
         HardwareIntf(bus, objPath.c_str(), HardwareIntf::action::defer_emit)
     {
         errorLogId(errorLogIdValue);
+        pelid(static_cast<uint32_t>(errorLogIdValue));
         failingUnitId(failingUnitIdValue);
         this->HardwareIntf::emit_object_added();
     }
@@ -484,6 +497,7 @@ class Entry : public virtual openpower::dump::Entry, public virtual SBEIntf
         SBEIntf(bus, objPath.c_str(), SBEIntf::action::defer_emit)
     {
         errorLogId(errorLogIdValue);
+        pelid(static_cast<uint32_t>(errorLogIdValue));
         failingUnitId(failingUnitIdValue);
         if (dumpFilesPathValue.has_value())
         {
