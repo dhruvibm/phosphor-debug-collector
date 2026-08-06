@@ -133,7 +133,8 @@ std::unique_ptr<phosphor::dump::Entry> DumpEntryFactory::createSystemDumpEntry(
     return std::make_unique<system::Entry>(
         bus, objPath.c_str(), id, timeStamp, 0,
         phosphor::dump::OperationStatus::InProgress, dumpParams.originatorId,
-        dumpParams.originatorType, mgr);
+        dumpParams.originatorType, mgr,
+        static_cast<uint32_t>(dumpParams.eid.value_or(0)));
 }
 
 std::unique_ptr<phosphor::dump::Entry>
@@ -158,7 +159,8 @@ std::unique_ptr<phosphor::dump::Entry>
             phosphor::dump::OperationStatus::InProgress,
             dumpParams.originatorId, dumpParams.originatorType,
             system::SystemImpact::NonDisruptive,
-            dumpParams.userChallenge.value_or(""), mgr);
+            dumpParams.userChallenge.value_or(""), mgr,
+            static_cast<uint32_t>(dumpParams.eid.value_or(0)));
     }
 
     return std::make_unique<resource::Entry>(
@@ -166,7 +168,8 @@ std::unique_ptr<phosphor::dump::Entry>
         dumpParams.vspString.value_or(""),
         dumpParams.userChallenge.value_or(""), dumpParams.acfPath.value_or(""),
         phosphor::dump::OperationStatus::InProgress, dumpParams.originatorId,
-        dumpParams.originatorType, mgr);
+        dumpParams.originatorType, mgr,
+        static_cast<uint32_t>(dumpParams.eid.value_or(0)));
 }
 
 std::unique_ptr<phosphor::dump::Entry>
