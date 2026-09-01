@@ -21,6 +21,7 @@ endif
 
 tests = {
     'dump_metadata_test': ['../dump_metadata.cpp', 'fsync_fault.cpp'],
+    'dump_create_params_test': [],
     'core_dump_retry_test': ['../core_dump_retry.cpp'],
     'debug_inif_test': ['../dump_serialize.cpp'],
     'op_dump_policy_test': [],

@@ -3,6 +3,7 @@
 #include "dump_manager_bmc.hpp"
 
 #include "bmc_dump_entry.hpp"
+#include "dump_create_params.hpp"
 #include "dump_types.hpp"
 #include "xyz/openbmc_project/Common/error.hpp"
 #include "xyz/openbmc_project/Dump/Create/error.hpp"
@@ -38,11 +39,6 @@ constexpr auto BMC_DUMP = "BMC_DUMP";
 sdbusplus::object_path Manager::createDump(
     phosphor::dump::DumpCreateParams params)
 {
-    if (params.size() > CREATE_DUMP_MAX_PARAMS)
-    {
-        lg2::warning("BMC dump accepts not more than 2 additional parameters");
-    }
-
     // Get the originator id and type from params
     std::string originatorId;
     originatorTypes originatorType;
@@ -77,7 +73,9 @@ sdbusplus::object_path Manager::createDump(
               dumpTypeToString(dumpType).value_or("unknown").c_str(), "PATH",
               path);
 
-    auto id = captureDump(dumpType, path);
+    const auto snapshot = serializeCreateDumpParameters(
+        params, dumpTypeToString(dumpType).value_or("unknown"));
+    auto id = captureDump(dumpType, path, snapshot);
 
     // Entry Object path.
     auto objPath = std::filesystem::path(baseEntryPath) / std::to_string(id);
@@ -110,7 +108,8 @@ sdbusplus::object_path Manager::createDump(
     return objPath.string();
 }
 
-uint32_t Manager::captureDump(DumpTypes type, const std::string& path)
+uint32_t Manager::captureDump(DumpTypes type, const std::string& path,
+                              const std::string& snapshot)
 {
     // Get Dump size.
     auto size = getAllowedSize();
@@ -127,7 +126,8 @@ uint32_t Manager::captureDump(DumpTypes type, const std::string& path)
         auto strType = dumpTypeToString(type).value_or("unknown");
         execl("/usr/bin/dreport", "dreport", "-d", dumpPath.c_str(), "-i",
               id.c_str(), "-s", std::to_string(size).c_str(), "-q", "-v", "-p",
-              path.empty() ? "" : path.c_str(), "-t", strType.c_str(), nullptr);
+              path.empty() ? "" : path.c_str(), "-t", strType.c_str(),
+              "--extra", snapshot.c_str(), nullptr);
 
         // dreport script execution is failed.
         auto error = errno;

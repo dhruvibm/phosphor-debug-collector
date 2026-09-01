@@ -29,6 +29,8 @@ Options:
         -s, --size <size>     Maximum allowed size(in KB) of the archive.
                               Report will be truncated in case size exceeds
                               this limit. Default size is unlimited.
+        -e, --extra <JSON>    Optional structured CreateDump request snapshot.
+                              Stored verbatim as createdump_params.json.
         -v, —-verbose         Increase logging verbosity.
         -q, —-quiet           Only log fatal errors to stderr
         -h, —-help            Display this help and exit.
@@ -79,6 +81,7 @@ declare -x summary_log=""
 declare -x cur_dump_size=0
 declare -x pid=$ZERO
 declare -x elog_id=""
+declare -x create_dump_params=""
 declare -x dreport_cleanup_queue=""
 declare dreport_job_dir=""
 declare dreport_core_source=""
@@ -317,6 +320,12 @@ function main()
         return "$result"
     fi
 
+    if [ -n "$create_dump_params" ] && \
+        ! printf '%s\n' "$create_dump_params" > "$name_dir/createdump_params.json"; then
+        log_error "Could not retain the CreateDump request snapshot"
+        return "$RESOURCE_UNAVAILABLE"
+    fi
+
     if [ "$dump_type" = "$TYPE_CORE" ]; then
         dreport_core_source="$optional_path"
         dreport_core_identity=$(cleanup_file_identity "$optional_path") || \
@@ -341,8 +350,8 @@ function main()
     return "$result"
 }
 
-TEMP=$(getopt -o n:d:i:t:s:p:vqh \
-        --long name:,dir:,dumpid:,type:,size:,path:,verbose,quiet,help \
+TEMP=$(getopt -o n:d:i:t:s:p:e:vqh \
+        --long name:,dir:,dumpid:,type:,size:,path:,extra:,verbose,quiet,help \
     -- "$@")
 
 # shellcheck disable=SC2181
@@ -375,6 +384,9 @@ while [[ $# -gt 1 ]]; do
             shift 2 ;;
         -p|--path)
             optional_path=$2
+            shift 2 ;;
+        -e|--extra)
+            create_dump_params=$2
             shift 2 ;;
         -v|--verbose)
             verbose=$TRUE
