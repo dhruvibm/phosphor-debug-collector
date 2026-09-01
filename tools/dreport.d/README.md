@@ -100,6 +100,23 @@ contract. `TMP_DIR` is exported as private per-job scratch; extensions must put
 temporary output there and finish persistent publication before returning.
 Individual collection plugins may fail without discarding other collected diagnostics.
 
+
+## Request snapshot
+
+For BMC requests, the manager passes `--extra` as one JSON argument. The engine
+writes it verbatim to `createdump_params.json` before running collection plugins,
+including for empty profiles. The exported `create_dump_params` variable is also
+available to a packaging extension. No request field is evaluated as shell code.
+
+The version 1 document contains `requested` with the six original fields
+`DumpType`, `ErrorType`, `EventId`, `FilePath`, `OriginatorId` and `OriginatorType`.
+Qualified D-Bus type strings and original value types are preserved. A missing
+field is `null`; an explicitly empty string is `""`. `effective.collectionProfile`
+records the selected collection profile separately, including the default `user`
+profile or the profile selected by an error mapping. Manual invocations omit the
+snapshot unless `--extra` is supplied. Command-line callers supplying `--extra`
+are responsible for its JSON format; the engine treats it as opaque data.
+
 ## Failed-job scratch cleanup
 
 Collection names remain archive basenames, while each invocation uses a separate

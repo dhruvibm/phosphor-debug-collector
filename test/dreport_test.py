@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the installed dreport engine with isolated data and command fixtures."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -220,6 +221,23 @@ class DreportTest(unittest.TestCase):
         self.profile("elog", 'printf "%s:%s" "$pid" "$elog_id" > "$name_dir/elog"\n')
         self.run_dreport("--type", "elog", "--path", "/xyz/openbmc_project/logging/entry/99")
         self.assertEqual(self.archive_members()["collection/elog"], b"456:99")
+
+    def test_request_snapshot_is_archived_without_evaluation(self):
+        marker = self.root / "executed"
+        value = f"quote'\"=\nnew line $(touch {marker}); `touch {marker}`"
+        snapshot = {"version": 1, "requested": {"DumpType": value,
+                    "FilePath": "", "ErrorType": None, "EventId": "42",
+                    "OriginatorId": "one=two", "OriginatorType": "external"},
+                    "effective": {"collectionProfile": "user"}}
+        self.run_dreport("--extra", json.dumps(snapshot))
+        members = self.archive_members()
+        self.assertEqual(json.loads(members["collection/createdump_params.json"]), snapshot)
+        self.assertFalse(marker.exists())
+
+    def test_request_snapshot_reaches_empty_custom_profile(self):
+        (self.share / "pl_empty.d").mkdir()
+        self.run_dreport("--type", "empty", "--extra", '{"requested":{}}')
+        self.assertIn("collection/createdump_params.json", self.archive_members())
 
 
 if __name__ == "__main__":

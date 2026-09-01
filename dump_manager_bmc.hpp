@@ -91,9 +91,11 @@ class Manager :
      *  @param[in] type - Type of the dump to pass to dreport
      *  @param[in] path - An absolute path to the file
      *             to be included as part of Dump package.
+     *  @param[in] snapshot - JSON snapshot of the original request fields.
      *  @return id - The Dump entry id number.
      */
-    uint32_t captureDump(DumpTypes type, const std::string& path);
+    uint32_t captureDump(DumpTypes type, const std::string& path,
+                         const std::string& snapshot);
 
     /** @brief Reconcile the final artifact after a worker exits.
      *  A directory may have been created and fully written before the event
