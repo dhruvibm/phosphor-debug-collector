@@ -225,11 +225,40 @@ openpower::dump::DumpParameters extractDumpParameters(
         throwInvalidArgument("ERROR_LOG_ID", "OUT_OF_RANGE");
     }
 
+    // This additive CreateParameters contract is paired with the PDI schema.
+    // A literal keeps community-PDI compilation possible without fabricating
+    // a generated enum; the accepted values use real Progress enum parsing.
+    constexpr auto statusKey =
+        "com.ibm.Dump.Create.CreateParameters.OperationStatus";
+    auto status = phosphor::dump::OperationStatus::InProgress;
+    if (const auto value = safeExtractParameter<std::string>(statusKey, params))
+    {
+        try
+        {
+            status = sdbusplus::xyz::openbmc_project::Common::server::Progress::
+                convertOperationStatusFromString(*value);
+        }
+        catch (const std::exception&)
+        {
+            throwInvalidArgument("OPERATION_STATUS", "INVALID_INPUT");
+        }
+        if (status != phosphor::dump::OperationStatus::InProgress &&
+            status != phosphor::dump::OperationStatus::NotStarted)
+        {
+            throwInvalidArgument("OPERATION_STATUS", "UNSUPPORTED_STATUS");
+        }
+        if (status == phosphor::dump::OperationStatus::NotStarted &&
+            dumpType != OpDumpTypes::System && dumpType != OpDumpTypes::Resource)
+        {
+            throwInvalidArgument("OPERATION_STATUS", "UNSUPPORTED_DUMP_TYPE");
+        }
+    }
+
     return {dumpType,      vspString,
             userChallenge, acfPath,
             eid,           fid,
             originatorId,  originatorType,
-            dumpFilesPath, sbeDumpTriggerType};
+            dumpFilesPath, sbeDumpTriggerType, status};
 }
 
 [[noreturn]] void throwInvalidArgument(const std::string& argumentName,
