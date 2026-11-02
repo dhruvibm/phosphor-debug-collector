@@ -88,51 +88,54 @@ std::unique_ptr<phosphor::dump::Entry> DumpEntryFactory::createSystemDumpEntry(
     uint32_t id, const std::filesystem::path& objPath, uint64_t timeStamp,
     const DumpParameters& dumpParams)
 {
-    using Unavailable =
-        sdbusplus::xyz::openbmc_project::Common::Error::Unavailable;
+    if (dumpParams.status != phosphor::dump::OperationStatus::NotStarted)
+    {
+        using Unavailable =
+            sdbusplus::xyz::openbmc_project::Common::Error::Unavailable;
 
-    if (openpower::dump::util::isSystemDumpInProgress(bus))
-    {
-        lg2::error("Another dump in progress or available to offload");
-        elog<Unavailable>();
-    }
+        if (openpower::dump::util::isSystemDumpInProgress(bus))
+        {
+            lg2::error("Another dump in progress or available to offload");
+            elog<Unavailable>();
+        }
 
-    using NotAllowed =
-        sdbusplus::xyz::openbmc_project::Common::Error::NotAllowed;
-    using Reason = xyz::openbmc_project::Common::NotAllowed::REASON;
+        using NotAllowed =
+            sdbusplus::xyz::openbmc_project::Common::Error::NotAllowed;
+        using Reason = xyz::openbmc_project::Common::NotAllowed::REASON;
 
-    auto isHostRunning = false;
-    phosphor::dump::HostState hostState;
-    try
-    {
-        isHostRunning = phosphor::dump::isHostRunning();
-        hostState = phosphor::dump::getHostState();
-    }
-    catch (const std::exception& e)
-    {
-        lg2::error(
-            "System state cannot be determined, system dump is not allowed: "
-            "{ERROR}",
-            "ERROR", e);
-        elog<NotAllowed>(Reason("System dump not allowed currently."));
-    }
-    bool isHostQuiesced = hostState == phosphor::dump::HostState::Quiesced;
-    bool isHostTransitioningToOff =
-        hostState == phosphor::dump::HostState::TransitioningToOff;
-    // Allow creating system dump only when the host is up or quiesced
-    // starting to power off
-    if (!isHostRunning && !isHostQuiesced && !isHostTransitioningToOff)
-    {
-        lg2::error("System dump can be initiated only when the host is up "
-                   "or quiesced or starting to poweroff");
-        elog<NotAllowed>(Reason(
-            "System dump can be initiated only when the host is up "
-            "or quiesced or starting to poweroff"));
+        auto isHostRunning = false;
+        phosphor::dump::HostState hostState;
+        try
+        {
+            isHostRunning = phosphor::dump::isHostRunning();
+            hostState = phosphor::dump::getHostState();
+        }
+        catch (const std::exception& e)
+        {
+            lg2::error(
+                "System state cannot be determined, system dump is not allowed: "
+                "{ERROR}",
+                "ERROR", e);
+            elog<NotAllowed>(Reason("System dump not allowed currently."));
+        }
+        bool isHostQuiesced = hostState == phosphor::dump::HostState::Quiesced;
+        bool isHostTransitioningToOff =
+            hostState == phosphor::dump::HostState::TransitioningToOff;
+        // Allow creating system dump only when the host is up or quiesced
+        // starting to power off
+        if (!isHostRunning && !isHostQuiesced && !isHostTransitioningToOff)
+        {
+            lg2::error("System dump can be initiated only when the host is up "
+                       "or quiesced or starting to poweroff");
+            elog<NotAllowed>(Reason(
+                "System dump can be initiated only when the host is up "
+                "or quiesced or starting to poweroff"));
+        }
     }
 
     return std::make_unique<system::Entry>(
         bus, objPath.c_str(), id, timeStamp, 0,
-        phosphor::dump::OperationStatus::InProgress, dumpParams.originatorId,
+        dumpParams.status, dumpParams.originatorId,
         dumpParams.originatorType, mgr,
         static_cast<uint32_t>(dumpParams.eid.value_or(0)));
 }
@@ -146,17 +149,19 @@ std::unique_ptr<phosphor::dump::Entry>
         sdbusplus::xyz::openbmc_project::Common::Error::NotAllowed;
     using Reason = xyz::openbmc_project::Common::NotAllowed::REASON;
 
-    if (!phosphor::dump::isHostRunning())
+    if (dumpParams.status != phosphor::dump::OperationStatus::NotStarted &&
+        !phosphor::dump::isHostRunning())
     {
         elog<NotAllowed>(
             Reason("Resource dump can be initiated only when the host is up"));
     }
 
-    if (createsNonDisruptiveSystemDump(dumpParams.vspString))
+    if (dumpParams.status != phosphor::dump::OperationStatus::NotStarted &&
+        createsNonDisruptiveSystemDump(dumpParams.vspString))
     {
         return std::make_unique<system::Entry>(
             bus, objPath.c_str(), id, timeStamp, 0,
-            phosphor::dump::OperationStatus::InProgress,
+            dumpParams.status,
             dumpParams.originatorId, dumpParams.originatorType,
             system::SystemImpact::NonDisruptive,
             dumpParams.userChallenge.value_or(""), mgr,
@@ -167,7 +172,7 @@ std::unique_ptr<phosphor::dump::Entry>
         bus, objPath.c_str(), id, timeStamp, 0,
         dumpParams.vspString.value_or(""),
         dumpParams.userChallenge.value_or(""), dumpParams.acfPath.value_or(""),
-        phosphor::dump::OperationStatus::InProgress, dumpParams.originatorId,
+        dumpParams.status, dumpParams.originatorId,
         dumpParams.originatorType, mgr,
         static_cast<uint32_t>(dumpParams.eid.value_or(0)));
 }
@@ -250,6 +255,7 @@ std::unique_ptr<phosphor::dump::Entry> DumpEntryFactory::createEntry(
 
     auto entryType = dumpParams.type;
     if (dumpParams.type == OpDumpTypes::Resource &&
+        dumpParams.status != phosphor::dump::OperationStatus::NotStarted &&
         createsNonDisruptiveSystemDump(dumpParams.vspString))
     {
         entryType = OpDumpTypes::System;

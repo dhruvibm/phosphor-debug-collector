@@ -33,6 +33,8 @@ struct DumpParameters
     phosphor::dump::originatorTypes originatorType;
     std::optional<std::string> dumpFilesPath;
     std::optional<SBEDumpTriggerType> sbeDumpTriggerType;
+    phosphor::dump::OperationStatus status =
+        phosphor::dump::OperationStatus::InProgress;
 };
 
 namespace util
