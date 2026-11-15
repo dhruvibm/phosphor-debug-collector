@@ -13,10 +13,10 @@
 #include <sdbusplus/server/manager.hpp>
 
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -72,8 +72,8 @@ class Entries : public testing::Test
     }
     void TearDown() override
     {
-        reporter.reset();
         dump_test::clearSyncFault();
+        reporter.reset();
         objects.reset();
         bus->detach_event();
         bus.reset();
@@ -115,6 +115,28 @@ class Entries : public testing::Test
         for (unsigned i = 0; i < count; ++i)
             ASSERT_GE(sd_event_run(event.get(), 1000), 0);
     }
+    void runClient(const std::function<void(sdbusplus::bus_t&)>& operation)
+    {
+        std::atomic<bool> done{false};
+        std::exception_ptr failure;
+        std::jthread requester([&] {
+            try
+            {
+                auto client = sdbusplus::bus::new_bus();
+                operation(client);
+            }
+            catch (...)
+            {
+                failure = std::current_exception();
+            }
+            done = true;
+        });
+        while (!done)
+            EXPECT_GE(sd_event_run(event.get(), 10000), 0);
+        requester.join();
+        if (failure)
+            std::rethrow_exception(failure);
+    }
     static void drain(sdbusplus::bus_t& connection)
     {
         for (unsigned i = 0; i < 30; ++i)
@@ -123,11 +145,11 @@ class Entries : public testing::Test
             connection.wait(std::chrono::microseconds(1000));
         }
     }
-    std::unique_ptr<phosphor::dump::ActionReporter> reporter;
     std::filesystem::path root;
     std::unique_ptr<sdbusplus::bus_t> bus;
     phosphor::dump::EventPtr event;
     std::unique_ptr<sdbusplus::server::manager_t> objects;
+    std::unique_ptr<phosphor::dump::ActionReporter> reporter;
 };
 
 TEST(EntryParameters, RestrictedInitialStatus)
@@ -404,6 +426,12 @@ TEST_F(Entries, FailedFilesystemDeleteReturnsTypedDbusErrorAndRetainsEntry)
     const auto id = create(*current, staged());
     const auto file = artifact(id);
     pump();
+    auto observer = sdbusplus::bus::new_bus();
+    unsigned actions{};
+    sdbusplus::bus::match_t match(
+        observer,
+        "type='signal',interface='xyz.openbmc_project.Dump.Actions',member='Completed'",
+        [&](sdbusplus::message_t&) { ++actions; });
     const auto directory = file.parent_path();
     std::filesystem::permissions(directory,
                                  std::filesystem::perms::owner_read |
@@ -438,10 +466,141 @@ TEST_F(Entries, FailedFilesystemDeleteReturnsTypedDbusErrorAndRetainsEntry)
     requester.join();
     std::filesystem::permissions(directory, std::filesystem::perms::owner_all);
     EXPECT_EQ(response, "xyz.openbmc_project.Common.Error.InternalFailure");
+    drain(observer);
+    EXPECT_EQ(actions, 0);
     EXPECT_EQ(current->count(), 1);
     EXPECT_TRUE(std::filesystem::exists(file));
     EXPECT_TRUE(
         std::filesystem::exists(directory / ".preserve" / OP_SERIAL_FILE));
+}
+
+TEST_F(Entries, RealDbusStatusRejectsFalseReadinessAndFailedCommit)
+{
+    auto current = manager();
+    const auto id = create(*current, staged(false));
+    const std::string service(bus->get_unique_name());
+    const auto object =
+        "/xyz/openbmc_project/dump/system/entry/" + std::format("{:08X}", id);
+    auto set = [&](const char* status) {
+        runClient([&](sdbusplus::bus_t& client) {
+            auto method = client.new_method_call(
+                service.c_str(), object.c_str(),
+                "org.freedesktop.DBus.Properties", "Set");
+            method.append("xyz.openbmc_project.Common.Progress", "Status",
+                          std::variant<std::string>{status});
+            client.call(method, 1000000);
+        });
+    };
+    auto unavailable = [&](const char* state) {
+        try
+        {
+            set(state);
+            ADD_FAILURE() << "failed property write was acknowledged";
+        }
+        catch (const sdbusplus::exception::SdBusError& error)
+        {
+            EXPECT_STREQ(error.name(),
+                         "xyz.openbmc_project.Common.Error.Unavailable");
+        }
+    };
+    unavailable(
+        "xyz.openbmc_project.Common.Progress.OperationStatus.Completed");
+    EXPECT_EQ(current->at(id).status(), State::NotStarted);
+    EXPECT_NO_THROW(
+        set("xyz.openbmc_project.Common.Progress.OperationStatus.Failed"));
+    EXPECT_EQ(current->at(id).status(), State::Failed);
+    const auto record =
+        root / std::format("{:08X}", id) / ".preserve" / OP_SERIAL_FILE;
+    std::filesystem::remove(record);
+    std::filesystem::create_directory(record);
+    unavailable("xyz.openbmc_project.Common.Progress.OperationStatus.Aborted");
+    EXPECT_EQ(current->at(id).status(), State::Failed);
+}
+
+TEST_F(Entries, RealDbusRegistrationReturnsDeclaredOperationalError)
+{
+    auto current = manager();
+    const auto allocator = root / ".allocator.json";
+    std::filesystem::remove(allocator);
+    std::filesystem::create_directory(allocator);
+    const std::string service(bus->get_unique_name());
+    std::string response;
+    runClient([&](sdbusplus::bus_t& client) {
+        auto method = client.new_method_call(
+            service.c_str(), "/xyz/openbmc_project/dump/system",
+            "xyz.openbmc_project.Dump.Create", "CreateDump");
+        method.append(staged(false));
+        try
+        {
+            client.call(method, 1000000);
+            response = "unexpected-success";
+        }
+        catch (const sdbusplus::exception::SdBusError& error)
+        {
+            response = error.name();
+        }
+    });
+    EXPECT_EQ(response, "xyz.openbmc_project.Common.Error.Unavailable");
+    EXPECT_EQ(current->count(), 0);
+}
+
+TEST_F(Entries, ExternalOffloadAcknowledgementCommitsBeforeItsAction)
+{
+    auto current = manager();
+    const auto id = create(*current, staged(false));
+    const auto file = artifact(id, false);
+    pump();
+    const auto record = file.parent_path() / ".preserve" / OP_SERIAL_FILE;
+    const auto previous = storage::readJson(record);
+    auto observer = sdbusplus::bus::new_bus();
+    unsigned actions{};
+    sdbusplus::bus::match_t match(
+        observer,
+        "type='signal',interface='xyz.openbmc_project.Dump.Actions',member='Completed'",
+        [&](sdbusplus::message_t&) { ++actions; });
+    const std::string service(bus->get_unique_name());
+    const auto object =
+        "/xyz/openbmc_project/dump/system/entry/" + std::format("{:08X}", id);
+    auto acknowledge = [&] {
+        runClient([&](sdbusplus::bus_t& client) {
+            auto method = client.new_method_call(
+                service.c_str(), object.c_str(),
+                "org.freedesktop.DBus.Properties", "Set");
+            method.append("xyz.openbmc_project.Dump.Entry", "Offloaded",
+                          std::variant<bool>{true});
+            client.call(method, 1000000);
+        });
+    };
+    std::filesystem::remove(record);
+    std::filesystem::create_directory(record);
+    try
+    {
+        acknowledge();
+        ADD_FAILURE() << "failed offload acknowledgement returned success";
+    }
+    catch (const sdbusplus::exception::SdBusError& error)
+    {
+        EXPECT_STREQ(error.name(),
+                     "xyz.openbmc_project.Common.Error.Unavailable");
+    }
+    EXPECT_FALSE(current->at(id).offloaded());
+    drain(observer);
+    EXPECT_EQ(actions, 0);
+    std::filesystem::remove(record);
+    storage::writeJson(record, previous);
+    EXPECT_NO_THROW(acknowledge());
+    EXPECT_TRUE(current->at(id).offloaded());
+    EXPECT_EQ(storage::readJson(record).at("offloaded"), true);
+    drain(observer);
+    EXPECT_EQ(actions, 1);
+    EXPECT_NO_THROW(acknowledge());
+    drain(observer);
+    EXPECT_EQ(actions, 1);
+    current.reset();
+    auto restored = manager();
+    EXPECT_TRUE(restored->at(id).offloaded());
+    drain(observer);
+    EXPECT_EQ(actions, 1);
 }
 
 TEST_F(Entries, RestoredInterfacesAddedContainsCompleteStateExactlyOnce)
@@ -532,6 +691,21 @@ TEST_F(Entries, CorruptPendingMetadataDoesNotReuseItsIdentity)
     EXPECT_GT(create(*restored, staged()) & DUMP_ID_VALUE_MASK,
               id & DUMP_ID_VALUE_MASK);
     EXPECT_TRUE(std::filesystem::exists(record));
+}
+
+TEST_F(Entries, ExhaustedOrOversizedAllocatorCannotWrapIdentifiers)
+{
+    storage::writeHighWater(root, DUMP_ID_VALUE_MASK);
+    {
+        auto current = manager();
+        EXPECT_THROW(current->createDump(staged()), std::exception);
+    }
+    storage::writeJson(
+        root / ".allocator.json",
+        {{"version", 1}, {"lastEntryId", uint64_t{0x100000001}}});
+    EXPECT_THROW(storage::readHighWater(root), std::exception);
+    auto current = manager();
+    EXPECT_THROW(current->createDump(staged()), std::exception);
 }
 
 TEST_F(Entries, CorruptAllocatorRefusesNewIdentity)
