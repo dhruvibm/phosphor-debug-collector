@@ -7,4 +7,5 @@ phosphor_dump_manager_sources += [
     'dump-extensions/openpower-dumps/dump_entry_factory.cpp',
     'dump-extensions/openpower-dumps/openpower_dump_entry.cpp',
     'dump-extensions/openpower-dumps/entry_files.cpp',
+    'dump-extensions/openpower-dumps/entry_storage.cpp',
 ]

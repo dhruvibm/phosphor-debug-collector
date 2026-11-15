@@ -53,6 +53,40 @@ endforeach
 
 test('dreport', python, args: files('dreport_test.py'))
 test('map_gen', python, args: files('map_gen_test.py'))
+if get_option('openpower-dumps-extension').allowed()
+    entry_test = executable(
+        'op_entry_test',
+        'op_entry_test.cpp',
+        'fsync_fault.cpp',
+        '../dump_entry.cpp',
+        '../dump_manager.cpp',
+        '../dump_metadata.cpp',
+        '../dump_offload.cpp',
+        '../dump_utils.cpp',
+        '../watch.cpp',
+        '../dump-extensions/openpower-dumps/op_dump_util.cpp',
+        '../dump-extensions/openpower-dumps/dump_entry_factory.cpp',
+        '../dump-extensions/openpower-dumps/dump_manager_openpower.cpp',
+        '../dump-extensions/openpower-dumps/openpower_dump_entry.cpp',
+        '../dump-extensions/openpower-dumps/entry_storage.cpp',
+        '../dump-extensions/openpower-dumps/entry_files.cpp',
+        dump_types_hpp,
+        dump_types_cpp,
+        link_args: ['-Wl,--wrap=fsync'],
+        include_directories: ['.', '../'],
+        dependencies: [
+            gtest_dep,
+            gmock_dep,
+            sdbusplus_dep,
+            sdeventplus_dep,
+            phosphor_dbus_interfaces_dep,
+            phosphor_logging_dep,
+            nlohmann_json_dep,
+            libsystemd,
+        ],
+    )
+    test('op_entry_test', find_program('run-private-bus.sh'), args: [entry_test])
+endif
 
 # Exercise the production BMC event consumer, not only the inotify decoder.
 bmc_watch_test = executable(
