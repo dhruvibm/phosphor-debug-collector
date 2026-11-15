@@ -3,8 +3,6 @@
 #include "dump_manager.hpp"
 #include "dump_utils.hpp"
 
-#include <limits>
-
 #include <unistd.h>
 
 #include <com/ibm/Dump/Create/common.hpp>
@@ -20,6 +18,7 @@
 #include <ctime>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace openpower::dump::util
@@ -248,7 +247,8 @@ openpower::dump::DumpParameters extractDumpParameters(
             throwInvalidArgument("OPERATION_STATUS", "UNSUPPORTED_STATUS");
         }
         if (status == phosphor::dump::OperationStatus::NotStarted &&
-            dumpType != OpDumpTypes::System && dumpType != OpDumpTypes::Resource)
+            dumpType != OpDumpTypes::System &&
+            dumpType != OpDumpTypes::Resource)
         {
             throwInvalidArgument("OPERATION_STATUS", "UNSUPPORTED_DUMP_TYPE");
         }
@@ -258,7 +258,8 @@ openpower::dump::DumpParameters extractDumpParameters(
             userChallenge, acfPath,
             eid,           fid,
             originatorId,  originatorType,
-            dumpFilesPath, sbeDumpTriggerType, status};
+            dumpFilesPath, sbeDumpTriggerType,
+            status};
 }
 
 [[noreturn]] void throwInvalidArgument(const std::string& argumentName,

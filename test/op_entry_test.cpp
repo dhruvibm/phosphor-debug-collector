@@ -1,0 +1,590 @@
+#include "dump-extensions/openpower-dumps/dump_manager_openpower.hpp"
+#include "dump-extensions/openpower-dumps/entry_storage.hpp"
+#include "dump-extensions/openpower-dumps/op_dump_util.hpp"
+#include "dump-extensions/openpower-dumps/openpower_dump_entry.hpp"
+#include "fsync_fault.hpp"
+
+#include <unistd.h>
+
+#include <sdbusplus/bus/match.hpp>
+#include <sdbusplus/server/manager.hpp>
+
+#include <atomic>
+#include <format>
+#include <fstream>
+#include <thread>
+
+#include <gtest/gtest.h>
+
+namespace
+{
+using namespace openpower::dump;
+using State = phosphor::dump::OperationStatus;
+constexpr auto typeKey = "com.ibm.Dump.Create.CreateParameters.DumpType";
+constexpr auto statusKey =
+    "com.ibm.Dump.Create.CreateParameters.OperationStatus";
+constexpr auto eidKey = "com.ibm.Dump.Create.CreateParameters.ErrorLogId";
+constexpr auto resourceType = "com.ibm.Dump.Create.DumpType.Resource";
+constexpr auto systemType = "com.ibm.Dump.Create.DumpType.System";
+constexpr auto notStarted =
+    "xyz.openbmc_project.Common.Progress.OperationStatus.NotStarted";
+
+class TestManager : public Manager
+{
+  public:
+    TestManager(sdbusplus::bus_t& bus, const phosphor::dump::EventPtr& event,
+                const char* path, const std::string& base,
+                const std::filesystem::path& directory) :
+        OpDumpIfaces(bus, path), phosphor::dump::Manager(bus, path, base),
+        Manager(bus, event, path, base, directory)
+    {}
+    phosphor::dump::Entry& at(uint32_t id)
+    {
+        return *entries.at(id);
+    }
+    size_t count() const
+    {
+        return entries.size();
+    }
+};
+
+class Entries : public testing::Test
+{
+  protected:
+    void SetUp() override
+    {
+        char directory[] = "/tmp/pdc-entry-test-XXXXXX";
+        root = ::mkdtemp(directory);
+        bus = std::make_unique<sdbusplus::bus_t>(sdbusplus::bus::new_default());
+        sd_event* value{};
+        ASSERT_GE(sd_event_default(&value), 0);
+        event.reset(value);
+        bus->attach_event(event.get(), SD_EVENT_PRIORITY_NORMAL);
+        objects = std::make_unique<sdbusplus::server::manager_t>(
+            *bus, "/xyz/openbmc_project/dump");
+    }
+    void TearDown() override
+    {
+        dump_test::clearSyncFault();
+        objects.reset();
+        bus->detach_event();
+        bus.reset();
+        event.reset();
+        std::filesystem::remove_all(root);
+    }
+    std::unique_ptr<TestManager> manager()
+    {
+        auto result = std::make_unique<TestManager>(
+            *bus, event, "/xyz/openbmc_project/dump/system",
+            "/xyz/openbmc_project/dump/system/entry", root);
+        result->restore();
+        return result;
+    }
+    static phosphor::dump::DumpCreateParams staged(bool resource = true)
+    {
+        return {{typeKey, std::string(resource ? resourceType : systemType)},
+                {statusKey, std::string(notStarted)}};
+    }
+    uint32_t create(TestManager& manager,
+                    phosphor::dump::DumpCreateParams params)
+    {
+        const auto path = manager.createDump(std::move(params));
+        return *storage::parseEntryId(
+            std::filesystem::path(path.str).filename().string());
+    }
+    std::filesystem::path artifact(uint32_t id, bool resource = true,
+                                   std::string date = "20261115123456")
+    {
+        const auto text = std::format("{:08X}", id);
+        const auto path = root / text /
+                          ((resource ? "RSCDUMP.SERIAL." : "SYSDUMP.SERIAL.") +
+                           text + "." + date);
+        std::ofstream(path) << "real dump payload";
+        return path;
+    }
+    void pump(unsigned count = 30)
+    {
+        for (unsigned i = 0; i < count; ++i)
+            ASSERT_GE(sd_event_run(event.get(), 1000), 0);
+    }
+    std::filesystem::path root;
+    std::unique_ptr<sdbusplus::bus_t> bus;
+    phosphor::dump::EventPtr event;
+    std::unique_ptr<sdbusplus::server::manager_t> objects;
+};
+
+TEST(EntryParameters, RestrictedInitialStatus)
+{
+    EXPECT_EQ(util::extractDumpParameters({}).status, State::InProgress);
+    for (const auto type : {resourceType, systemType})
+    {
+        phosphor::dump::DumpCreateParams params{
+            {typeKey, std::string(type)}, {statusKey, std::string(notStarted)}};
+        EXPECT_EQ(util::extractDumpParameters(params).status,
+                  State::NotStarted);
+        for (const auto invalid : {"Completed", "Failed", "Aborted", "invalid"})
+        {
+            params[statusKey] =
+                std::string(
+                    "xyz.openbmc_project.Common.Progress.OperationStatus.") +
+                invalid;
+            EXPECT_THROW(util::extractDumpParameters(params), std::exception);
+        }
+        params[statusKey] = uint64_t{1};
+        EXPECT_THROW(util::extractDumpParameters(params), std::exception);
+    }
+    phosphor::dump::DumpCreateParams params{
+        {typeKey, std::string("com.ibm.Dump.Create.DumpType.Hostboot")},
+        {statusKey, std::string(notStarted)}};
+    EXPECT_THROW(util::extractDumpParameters(params), std::exception);
+    params = {{typeKey, std::string(systemType)},
+              {eidKey, uint64_t{0x100000000}}};
+    EXPECT_THROW(util::extractDumpParameters(params), std::exception);
+}
+
+TEST_F(Entries, PendingReservationPreservesTypeAssociationAndTimestamp)
+{
+    uint32_t id{};
+    uint64_t start{};
+    {
+        auto current = manager();
+        auto params = staged();
+        params[eidKey] = uint64_t{0x12345678};
+        params["com.ibm.Dump.Create.CreateParameters.ACFPath"] =
+            std::string("/tmp/acf");
+        id = create(*current, params);
+        EXPECT_EQ(id & DUMP_ID_TYPE_MASK, RESOURCE_DUMP_ID_PREFIX);
+        start = current->at(id).startTime();
+        EXPECT_GT(start, 0);
+        EXPECT_EQ(current->at(id).status(), State::NotStarted);
+    }
+    auto restored = manager();
+    EXPECT_EQ(restored->count(), 1);
+    EXPECT_EQ(restored->at(id).startTime(), start);
+    EXPECT_EQ(restored->at(id).status(), State::NotStarted);
+    auto& resource = dynamic_cast<resource::Entry&>(restored->at(id));
+    EXPECT_EQ(resource.pelid(), 0x12345678);
+    EXPECT_EQ(resource.acfPath(), "/tmp/acf");
+    EXPECT_GT(create(*restored, staged()) & DUMP_ID_VALUE_MASK,
+              id & DUMP_ID_VALUE_MASK);
+}
+
+TEST_F(Entries, EntryOnlySystemMakesNoPlatformCalls)
+{
+    auto current = manager();
+    const auto id = create(*current, staged(false));
+    EXPECT_EQ(id & DUMP_ID_TYPE_MASK, SYSTEM_DUMP_ID_PREFIX);
+    EXPECT_EQ(current->at(id).status(), State::NotStarted);
+}
+
+TEST_F(Entries, DeletedReservationDoesNotReuseIdentifier)
+{
+    uint32_t id{};
+    {
+        auto current = manager();
+        id = create(*current, staged());
+        current->at(id).delete_();
+        EXPECT_EQ(current->count(), 0);
+        EXPECT_FALSE(std::filesystem::exists(root / std::format("{:08X}", id)));
+    }
+    auto restored = manager();
+    EXPECT_GT(create(*restored, staged()) & DUMP_ID_VALUE_MASK,
+              id & DUMP_ID_VALUE_MASK);
+}
+
+TEST_F(Entries, ResourceCompletionAndReplayAreDurable)
+{
+    uint32_t id{};
+    uint64_t start{};
+    std::filesystem::path file;
+    {
+        auto current = manager();
+        id = create(*current, staged());
+        start = current->at(id).startTime();
+        file = artifact(id);
+        pump();
+        auto& entry = dynamic_cast<resource::Entry&>(current->at(id));
+        ASSERT_EQ(entry.status(), State::Completed);
+        EXPECT_EQ(entry.startTime(), start);
+        EXPECT_EQ(entry.dumpRequestStatus(),
+                  resource::Entry::HostResponse::Success);
+        const auto record = storage::readJson(
+            file.parent_path() / ".preserve" / OP_SERIAL_FILE);
+        EXPECT_EQ(
+            record.at("status"),
+            "xyz.openbmc_project.Common.Progress.OperationStatus.Completed");
+        auto handle = entry.getFileHandle();
+        char content[32]{};
+        ASSERT_GT(::read(handle, content, sizeof(content)), 0);
+        EXPECT_EQ(std::string(content), "real dump payload");
+        std::ofstream(file, std::ios::app) << "changed";
+        pump();
+        EXPECT_EQ(entry.size(), 17);
+    }
+    // A changed committed artifact must be retained without fabricating a
+    // valid completed entry from mismatching durable metadata.
+    auto restored = manager();
+    EXPECT_EQ(restored->count(), 0);
+    EXPECT_TRUE(std::filesystem::exists(file));
+}
+
+TEST_F(Entries, PersistenceFailureRetainsPendingStateAndCanRetry)
+{
+    auto current = manager();
+    const auto id = create(*current, staged());
+    const auto metadata =
+        root / std::format("{:08X}", id) / ".preserve" / OP_SERIAL_FILE;
+    const auto previous = storage::readJson(metadata);
+    std::filesystem::remove(metadata);
+    std::filesystem::create_directory(metadata);
+    const auto file = artifact(id);
+    pump();
+    EXPECT_EQ(current->at(id).status(), State::NotStarted);
+    EXPECT_TRUE(std::filesystem::exists(file));
+    std::filesystem::remove(metadata);
+    storage::writeJson(metadata, previous);
+    // A duplicate final-file close is a legitimate replay after IO recovery.
+    std::ofstream(file, std::ios::app).close();
+    pump();
+    EXPECT_EQ(current->at(id).status(), State::Completed);
+}
+
+TEST_F(Entries, RestoreInstallsWatchesAndPreservesReadyMetadata)
+{
+    uint32_t id{};
+    uint64_t start{};
+    {
+        auto current = manager();
+        auto params = staged(false);
+        params[eidKey] = uint64_t{77};
+        id = create(*current, params);
+        start = current->at(id).startTime();
+    }
+    {
+        auto restored = manager();
+        artifact(id, false);
+        pump();
+        ASSERT_EQ(restored->at(id).status(), State::Completed);
+    }
+    auto restored = manager();
+    ASSERT_EQ(restored->at(id).status(), State::Completed);
+    EXPECT_EQ(restored->at(id).startTime(), start);
+    EXPECT_EQ(dynamic_cast<openpower::dump::Entry&>(restored->at(id)).pelid(),
+              77);
+}
+
+TEST_F(Entries, InvalidAndAmbiguousFilesDoNotComplete)
+{
+    auto current = manager();
+    const auto id = create(*current, staged());
+    auto wrongTag = artifact(id, false);
+    pump();
+    EXPECT_EQ(current->at(id).status(), State::NotStarted);
+    EXPECT_FALSE(storage::parseDumpFile(wrongTag));
+    std::filesystem::remove(wrongTag);
+    auto impossible = artifact(id, true, "20260230123456");
+    EXPECT_FALSE(storage::parseDumpFile(impossible));
+    std::filesystem::remove(impossible);
+    auto valid = artifact(id);
+    auto second = artifact(id, true, "20261115123457");
+    EXPECT_THROW(storage::findDumpFile(valid.parent_path()), std::exception);
+    pump();
+    EXPECT_EQ(current->at(id).status(), State::NotStarted);
+    std::filesystem::remove(second);
+    std::filesystem::remove(valid);
+    std::filesystem::create_symlink("/etc/passwd", valid);
+    EXPECT_FALSE(storage::parseDumpFile(valid));
+}
+
+TEST_F(Entries, ExternalFailurePersistsAndCannotForgeReadiness)
+{
+    uint32_t id{};
+    {
+        auto current = manager();
+        id = create(*current, staged(false));
+        auto& entry = dynamic_cast<openpower::dump::Entry&>(current->at(id));
+        EXPECT_THROW(entry.status(State::Completed), std::exception);
+        EXPECT_EQ(entry.status(), State::NotStarted);
+        entry.status(State::Failed);
+    }
+    auto restored = manager();
+    EXPECT_EQ(restored->at(id).status(), State::Failed);
+    const auto record =
+        root / std::format("{:08X}", id) / ".preserve" / OP_SERIAL_FILE;
+    std::filesystem::remove(record);
+    std::filesystem::create_directory(record);
+    EXPECT_THROW(restored->at(id).status(State::Aborted), std::exception);
+    EXPECT_EQ(restored->at(id).status(), State::Failed);
+}
+
+TEST_F(Entries, RealDbusReadyPropertiesAndFileHandleAgree)
+{
+    auto current = manager();
+    auto params = staged(false);
+    params[eidKey] = uint64_t{0x12345678};
+    const auto id = create(*current, params);
+    artifact(id, false);
+    pump();
+    ASSERT_EQ(current->at(id).status(), State::Completed);
+    const std::string service(bus->get_unique_name());
+    const auto object =
+        "/xyz/openbmc_project/dump/system/entry/" + std::format("{:08X}", id);
+    std::atomic<bool> done{false};
+    std::exception_ptr failure;
+    std::jthread requester([&] {
+        try
+        {
+            auto client = sdbusplus::bus::new_bus();
+            auto get = [&](const char* interface, const char* property) {
+                auto method = client.new_method_call(
+                    service.c_str(), object.c_str(),
+                    "org.freedesktop.DBus.Properties", "Get");
+                method.append(interface, property);
+                auto reply = client.call(method, 1000000);
+                std::variant<uint32_t, uint64_t, bool, std::string> result;
+                reply.read(result);
+                return result;
+            };
+            EXPECT_EQ(std::get<uint32_t>(
+                          get("org.open_power.Logging.PEL.PELID", "PELID")),
+                      0x12345678);
+            EXPECT_EQ(std::get<uint64_t>(
+                          get("xyz.openbmc_project.Dump.Entry", "Size")),
+                      17);
+            EXPECT_EQ(
+                std::get<std::string>(
+                    get("xyz.openbmc_project.Common.Progress", "Status")),
+                "xyz.openbmc_project.Common.Progress.OperationStatus.Completed");
+            auto method = client.new_method_call(
+                service.c_str(), object.c_str(),
+                "xyz.openbmc_project.Dump.Entry", "GetFileHandle");
+            auto reply = client.call(method, 1000000);
+            sdbusplus::message::unix_fd descriptor;
+            reply.read(descriptor);
+            char bytes[32]{};
+            EXPECT_GT(::read(descriptor, bytes, sizeof(bytes)), 0);
+            EXPECT_EQ(std::string(bytes), "real dump payload");
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+        }
+        done = true;
+    });
+    while (!done)
+        EXPECT_GE(sd_event_run(event.get(), 10000), 0);
+    requester.join();
+    if (failure)
+        std::rethrow_exception(failure);
+}
+
+TEST_F(Entries, FailedFilesystemDeleteReturnsTypedDbusErrorAndRetainsEntry)
+{
+    if (::geteuid() == 0)
+        GTEST_SKIP()
+            << "permission failure is exercised by the non-root validation run";
+    auto current = manager();
+    const auto id = create(*current, staged());
+    const auto file = artifact(id);
+    pump();
+    const auto directory = file.parent_path();
+    std::filesystem::permissions(directory,
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_exec);
+    const std::string service(bus->get_unique_name());
+    const auto object =
+        "/xyz/openbmc_project/dump/system/entry/" + std::format("{:08X}", id);
+    std::atomic<bool> done{false};
+    std::string response;
+    std::jthread requester([&] {
+        try
+        {
+            auto client = sdbusplus::bus::new_bus();
+            auto method = client.new_method_call(
+                service.c_str(), object.c_str(),
+                "xyz.openbmc_project.Object.Delete", "Delete");
+            client.call(method, 1000000);
+            response = "unexpected-success";
+        }
+        catch (const sdbusplus::exception::SdBusError& error)
+        {
+            response = error.name();
+        }
+        catch (const std::exception& error)
+        {
+            response = error.what();
+        }
+        done = true;
+    });
+    while (!done)
+        EXPECT_GE(sd_event_run(event.get(), 10000), 0);
+    requester.join();
+    std::filesystem::permissions(directory, std::filesystem::perms::owner_all);
+    EXPECT_EQ(response, "xyz.openbmc_project.Common.Error.InternalFailure");
+    EXPECT_EQ(current->count(), 1);
+    EXPECT_TRUE(std::filesystem::exists(file));
+    EXPECT_TRUE(
+        std::filesystem::exists(directory / ".preserve" / OP_SERIAL_FILE));
+}
+
+TEST_F(Entries, RestoredInterfacesAddedContainsCompleteStateExactlyOnce)
+{
+    uint32_t id{};
+    {
+        auto current = manager();
+        auto params = staged(false);
+        params[eidKey] = uint64_t{99};
+        id = create(*current, params);
+        artifact(id, false);
+        pump();
+    }
+    auto observer = sdbusplus::bus::new_bus();
+    unsigned added{};
+    using Property = std::variant<uint32_t, uint64_t, bool, std::string>;
+    std::map<std::string, std::map<std::string, Property>> properties;
+    sdbusplus::bus::match_t match(
+        observer,
+        "type='signal',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'",
+        [&](sdbusplus::message_t& message) {
+            sdbusplus::object_path object;
+            std::map<std::string, std::map<std::string, Property>> received;
+            message.read(object, received);
+            if (std::filesystem::path(object.str).filename() ==
+                std::format("{:08X}", id))
+            {
+                ++added;
+                properties = std::move(received);
+            }
+        });
+    auto restored = manager();
+    bus->flush();
+    for (unsigned i = 0; i < 30; ++i)
+    {
+        observer.process_discard();
+        observer.wait(std::chrono::microseconds(1000));
+    }
+    EXPECT_EQ(added, 1);
+    EXPECT_EQ(
+        std::get<std::string>(
+            properties.at("xyz.openbmc_project.Common.Progress").at("Status")),
+        "xyz.openbmc_project.Common.Progress.OperationStatus.Completed");
+    EXPECT_EQ(
+        std::get<uint32_t>(
+            properties.at("org.open_power.Logging.PEL.PELID").at("PELID")),
+        99);
+    EXPECT_EQ(std::get<uint64_t>(
+                  properties.at("xyz.openbmc_project.Dump.Entry").at("Size")),
+              17);
+}
+
+TEST_F(Entries, LegacyMetadataAndArtifactsUpgradeWithoutLosingAssociation)
+{
+    const uint32_t id = 0xA0000007;
+    std::filesystem::create_directory(root / "A0000007");
+    artifact(id, false);
+    storage::writeJson(root / "A0000007/.preserve/openpower_entry.json",
+                       {{"version", 1},
+                        {"dumpId", id},
+                        {"pelid", 123},
+                        {"systemImpact", 0},
+                        {"userChallenge", "legacy"}});
+    auto restored = manager();
+    ASSERT_EQ(restored->count(), 1);
+    auto& entry = dynamic_cast<system::Entry&>(restored->at(id));
+    EXPECT_EQ(entry.pelid(), 123);
+    EXPECT_EQ(entry.userChallenge(), "legacy");
+    EXPECT_EQ(entry.status(), State::Completed);
+    EXPECT_EQ(
+        storage::readJson(root / "A0000007/.preserve/openpower_entry.json")
+            .at("version"),
+        2);
+}
+
+TEST_F(Entries, CorruptPendingMetadataDoesNotReuseItsIdentity)
+{
+    uint32_t id{};
+    {
+        auto current = manager();
+        id = create(*current, staged());
+    }
+    const auto record =
+        root / std::format("{:08X}", id) / ".preserve" / OP_SERIAL_FILE;
+    std::ofstream(record) << "truncated";
+    auto restored = manager();
+    EXPECT_EQ(restored->count(), 0);
+    EXPECT_GT(create(*restored, staged()) & DUMP_ID_VALUE_MASK,
+              id & DUMP_ID_VALUE_MASK);
+    EXPECT_TRUE(std::filesystem::exists(record));
+}
+
+TEST_F(Entries, CorruptAllocatorRefusesNewIdentity)
+{
+    storage::writeJson(root / ".allocator.json",
+                       {{"version", 99}, {"lastEntryId", 1}});
+    auto current = manager();
+    EXPECT_THROW(current->createDump(staged()), std::exception);
+}
+} // namespace
+
+TEST_F(Entries, UncertainStatusCanBeConfirmedByAnIdempotentRetry)
+{
+    auto current = manager();
+    const auto id = create(*current, staged());
+    dump_test::failDirectorySyncAfter();
+    EXPECT_THROW(current->at(id).status(State::Failed),
+                 sdbusplus::exception::SdBusError);
+    EXPECT_EQ(current->at(id).status(), State::Failed);
+    const auto record =
+        root / std::format("{:08X}", id) / ".preserve" / OP_SERIAL_FILE;
+    EXPECT_EQ(storage::readJson(record).at("status"),
+              "xyz.openbmc_project.Common.Progress.OperationStatus.Failed");
+    EXPECT_NO_THROW(current->at(id).status(State::Failed));
+}
+
+TEST_F(Entries, UncertainAllocatorReplacementDoesNotReuseTheIdentity)
+{
+    auto current = manager();
+    dump_test::failDirectorySyncAfter();
+    EXPECT_THROW(create(*current, staged()),
+                 sdbusplus::xyz::openbmc_project::Common::Error::Unavailable);
+    EXPECT_EQ(current->count(), 0);
+    EXPECT_EQ(storage::readHighWater(root), 1);
+    EXPECT_EQ(create(*current, staged()) & DUMP_ID_VALUE_MASK, 2);
+}
+
+TEST_F(Entries, ProspectiveCompletionNeedsSuccessfulSyncBeforeReadiness)
+{
+    auto current = manager();
+    const auto id = create(*current, staged(false));
+    const auto file = artifact(id, false);
+    const auto details = storage::parseDumpFile(file);
+    ASSERT_TRUE(details);
+    auto& local = dynamic_cast<openpower::dump::Entry&>(current->at(id));
+    dump_test::failDirectorySyncAfter(1);
+    EXPECT_THROW(local.update(details->timestamp, details->size, file),
+                 phosphor::dump::MetadataDurabilityError);
+    EXPECT_NE(current->at(id).status(), State::Completed);
+    current.reset();
+    // Even a visible prospective Completed record is not public readiness if
+    // its storage cannot currently be synchronized on recovery.
+    dump_test::failDirectorySyncAfter(0, 20);
+    auto unavailable = manager();
+    EXPECT_EQ(unavailable->count(), 0);
+    unavailable.reset();
+    dump_test::clearSyncFault();
+    auto recovered = manager();
+    ASSERT_EQ(recovered->count(), 1);
+    EXPECT_EQ(recovered->at(id).status(), State::Completed);
+}
+
+TEST_F(Entries, FailedInitialRecordRemovesOnlyItsOwnedEmptyShell)
+{
+    auto current = manager();
+    dump_test::failFileSyncAfter(1);
+    EXPECT_THROW(create(*current, staged()),
+                 sdbusplus::xyz::openbmc_project::Common::Error::Unavailable);
+    EXPECT_EQ(current->count(), 0);
+    EXPECT_FALSE(std::filesystem::exists(root / "B0000001"));
+    EXPECT_EQ(storage::readHighWater(root), 1);
+    EXPECT_EQ(create(*current, staged()) & DUMP_ID_VALUE_MASK, 2);
+}

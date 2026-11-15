@@ -27,17 +27,21 @@ bool knownType(uint32_t id)
         case SYSTEM_DUMP_ID_PREFIX:
         case RESOURCE_DUMP_ID_PREFIX:
             return (id & DUMP_ID_VALUE_MASK) != 0;
-        default: return false;
+        default:
+            return false;
     }
 }
 } // namespace
 
 std::optional<uint32_t> parseEntryId(std::string_view text)
 {
-    if (text.size() != 8) return std::nullopt;
+    if (text.size() != 8)
+        return std::nullopt;
     uint32_t id{};
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id, 16);
-    if (error != std::errc{} || end != text.data() + text.size() || !knownType(id))
+    const auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), id, 16);
+    if (error != std::errc{} || end != text.data() + text.size() ||
+        !knownType(id))
         return std::nullopt;
     return id;
 }
@@ -48,15 +52,21 @@ std::optional<DumpFile> parseDumpFile(const std::filesystem::path& path)
         R"((SYSDUMP|RSCDUMP)\.[a-zA-Z0-9]+\.([0-9a-fA-F]{8})\.([0-9]{14}))");
     std::smatch match;
     const auto name = path.filename().string();
-    if (!std::regex_match(name, match, pattern)) return std::nullopt;
+    if (!std::regex_match(name, match, pattern))
+        return std::nullopt;
     const auto id = parseEntryId(match[2].str());
     const auto parentId = parseEntryId(path.parent_path().filename().string());
     if (!id || parentId != id ||
-        (match[1].str() == "RSCDUMP") != ((*id & DUMP_ID_TYPE_MASK) == RESOURCE_DUMP_ID_PREFIX))
+        (match[1].str() == "RSCDUMP") !=
+            ((*id & DUMP_ID_TYPE_MASK) == RESOURCE_DUMP_ID_PREFIX))
         return std::nullopt;
     std::error_code error;
-    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)) || error ||
-        std::filesystem::is_symlink(std::filesystem::symlink_status(path.parent_path(), error)) || error)
+    if (!std::filesystem::is_regular_file(
+            std::filesystem::symlink_status(path, error)) ||
+        error ||
+        std::filesystem::is_symlink(
+            std::filesystem::symlink_status(path.parent_path(), error)) ||
+        error)
         return std::nullopt;
     const auto time = match[3].str();
     std::tm tm{};
@@ -67,12 +77,16 @@ std::optional<DumpFile> parseDumpFile(const std::filesystem::path& path)
     tm.tm_mon -= 1;
     const auto epoch = ::timegm(&tm);
     std::tm normalized{};
-    if (epoch < 0 || ::gmtime_r(&epoch, &normalized) == nullptr) return std::nullopt;
+    if (epoch < 0 || ::gmtime_r(&epoch, &normalized) == nullptr)
+        return std::nullopt;
     char rendered[15]{};
-    if (std::strftime(rendered, sizeof(rendered), "%Y%m%d%H%M%S", &normalized) == 0 || time != rendered)
+    if (std::strftime(rendered, sizeof(rendered), "%Y%m%d%H%M%S",
+                      &normalized) == 0 ||
+        time != rendered)
         return std::nullopt;
     const auto size = std::filesystem::file_size(path, error);
-    if (error || size == 0) return std::nullopt;
+    if (error || size == 0)
+        return std::nullopt;
     return DumpFile{*id, static_cast<uint64_t>(epoch) * 1000000, size, path};
 }
 
@@ -83,7 +97,8 @@ std::optional<DumpFile> findDumpFile(const std::filesystem::path& directory)
     {
         if (auto file = parseDumpFile(item.path()))
         {
-            if (result) throw std::runtime_error("multiple final dump files");
+            if (result)
+                throw std::runtime_error("multiple final dump files");
             result = std::move(file);
         }
     }

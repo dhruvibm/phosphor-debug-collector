@@ -2,182 +2,394 @@
 
 #include "dump_manager.hpp"
 #include "dump_offload.hpp"
+#include "entry_storage.hpp"
 
-#include <nlohmann/json.hpp>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <phosphor-logging/elog.hpp>
 #include <phosphor-logging/lg2.hpp>
+#include <xyz/openbmc_project/Common/error.hpp>
 
-#include <fstream>
+#include <format>
+#include <stdexcept>
 
 namespace openpower::dump
 {
-
 namespace
 {
-std::filesystem::path getMetadataPath(const std::filesystem::path& dumpPath)
+using phosphor::dump::MetadataDurabilityError;
+using phosphor::dump::PersistenceResult;
+using Progress = sdbusplus::xyz::openbmc_project::Common::server::Progress;
+using Originated =
+    sdbusplus::xyz::openbmc_project::Common::server::OriginatedBy;
+
+nlohmann::json encodeMetadata(const EntryMetadata& metadata)
 {
-    return dumpPath / phosphor::dump::PRESERVE / OP_SERIAL_FILE;
+    nlohmann::json value = nlohmann::json::object();
+    if (metadata.systemImpact)
+        value["systemImpact"] = *metadata.systemImpact;
+    if (metadata.userChallenge)
+        value["userChallenge"] = *metadata.userChallenge;
+    if (metadata.vspString)
+        value["vspString"] = *metadata.vspString;
+    if (metadata.errorLogId)
+        value["errorLogId"] = *metadata.errorLogId;
+    if (metadata.failingUnitId)
+        value["failingUnitId"] = *metadata.failingUnitId;
+    if (metadata.acfPath)
+        value["acfPath"] = *metadata.acfPath;
+    if (metadata.dumpFilesPath)
+        value["dumpFilesPath"] = *metadata.dumpFilesPath;
+    if (metadata.sbeTrigger)
+        value["sbeTrigger"] = *metadata.sbeTrigger;
+    return value;
+}
+
+EntryMetadata decodeMetadata(const nlohmann::json& value)
+{
+    if (!value.is_object())
+        throw std::runtime_error("dump metadata is not an object");
+    EntryMetadata metadata;
+    if (value.contains("systemImpact"))
+    {
+        const auto impact = static_cast<uint32_t>(
+            storage::unsignedValue(value, "systemImpact", UINT32_MAX));
+        // Validate the generated enum before any property setter can retain
+        // an invalid value that would break later ObjectManager replies.
+        system::SystemIntf::convertSystemImpactToString(
+            static_cast<system::SystemImpact>(impact));
+        metadata.systemImpact = impact;
+    }
+    if (value.contains("userChallenge"))
+        metadata.userChallenge = value.at("userChallenge").get<std::string>();
+    if (value.contains("vspString"))
+        metadata.vspString = value.at("vspString").get<std::string>();
+    if (value.contains("errorLogId"))
+        metadata.errorLogId =
+            storage::unsignedValue(value, "errorLogId", UINT32_MAX);
+    if (value.contains("failingUnitId"))
+        metadata.failingUnitId =
+            storage::unsignedValue(value, "failingUnitId", UINT32_MAX);
+    if (value.contains("acfPath"))
+        metadata.acfPath = value.at("acfPath").get<std::string>();
+    if (value.contains("dumpFilesPath"))
+        metadata.dumpFilesPath = value.at("dumpFilesPath").get<std::string>();
+    if (value.contains("sbeTrigger"))
+    {
+        metadata.sbeTrigger = value.at("sbeTrigger").get<std::string>();
+        sdbusplus::common::com::ibm::dump::Create::
+            convertSBEDumpTriggerTypeFromString(*metadata.sbeTrigger);
+    }
+    return metadata;
+}
+struct LegacyCommon
+{
+    std::string originator;
+    originatorTypes originatorType;
+    uint64_t startTime;
+    bool offloaded;
+};
+
+std::optional<LegacyCommon> readLegacyCommon(
+    const std::filesystem::path& directory, uint32_t id)
+{
+    const auto path =
+        directory / phosphor::dump::PRESERVE / phosphor::dump::SERIAL_FILE;
+    if (!std::filesystem::exists(std::filesystem::symlink_status(path)))
+        return std::nullopt;
+    const auto value = storage::readJson(path);
+    if (storage::unsignedValue(value, "version", UINT32_MAX) !=
+            phosphor::dump::CLASS_SERIALIZATION_VERSION ||
+        storage::unsignedValue(value, "dumpId", UINT32_MAX) != id)
+        throw std::runtime_error(
+            "invalid legacy common dump metadata identity");
+    const auto& storedOriginator = value.at("originatorType");
+    const auto originatorType =
+        storedOriginator.is_string()
+            ? Originated::convertOriginatorTypesFromString(
+                  storedOriginator.get<std::string>())
+            : static_cast<originatorTypes>(
+                  storage::unsignedValue(value, "originatorType", UINT32_MAX));
+    Originated::convertOriginatorTypesToString(originatorType);
+    return LegacyCommon{value.at("originatorId").get<std::string>(),
+                        originatorType,
+                        storage::unsignedValue(value, "startTime"),
+                        value.value("offloaded", false)};
 }
 } // namespace
 
+phosphor::dump::OperationStatus Entry::status(OperationStatus value)
+{
+    if (!published)
+        return phosphor::dump::EntryIfaces::status(value, true);
+    if (value == status() && !stateNeedsConfirmation)
+        return value;
+    if (value == OperationStatus::Completed ||
+        status() == OperationStatus::Completed)
+        throwPropertyUnavailable(
+            "Readiness is established by the local artifact");
+    const auto result = persistState(value);
+    if (result == PersistenceResult::notCommitted)
+        throwPropertyUnavailable("The local dump state could not be committed");
+    const auto updated = phosphor::dump::EntryIfaces::status(value);
+    stateNeedsConfirmation = result == PersistenceResult::durabilityUnknown;
+    if (stateNeedsConfirmation)
+        throwPropertyUnavailable(
+            "Dump state replaced; durability unconfirmed, retry");
+    return updated;
+}
+
 void Entry::delete_()
 {
-    if (!file.empty())
+    try
     {
-        try
-        {
-            std::filesystem::remove_all(file.parent_path());
-        }
-        catch (const std::filesystem::filesystem_error& e)
-        {
-            lg2::error("Failed to delete dump file: {ERROR}", "ERROR", e);
-        }
+        if (directory.empty())
+            throw std::runtime_error("dump has no reservation directory");
+        auto checkWritable = [](const std::filesystem::path& path) {
+            if (::faccessat(AT_FDCWD, path.c_str(), W_OK | X_OK, AT_EACCESS) !=
+                0)
+                throw std::system_error(errno, std::generic_category(),
+                                        "remove dump directory");
+        };
+        checkWritable(directory.parent_path());
+        checkWritable(directory);
+        // Reject ordinary permission failures before removing any payload or
+        // reservation metadata. Later filesystem errors still preserve the
+        // live entry and are reported as failures, never successful actions.
+        for (const auto& item :
+             std::filesystem::recursive_directory_iterator(directory))
+            if (std::filesystem::is_directory(item.symlink_status()))
+                checkWritable(item.path());
+        std::filesystem::remove_all(directory);
+        storage::syncDirectory(directory.parent_path());
     }
-
+    catch (const std::exception& error)
+    {
+        lg2::error("Cannot delete local dump {DUMP_ID}: {ERROR}", "DUMP_ID", id,
+                   "ERROR", error);
+        throw sdbusplus::xyz::openbmc_project::Common::Error::InternalFailure{};
+    }
     phosphor::dump::Entry::delete_();
 }
 
 void Entry::initiateOffload(std::string uri)
 {
-    phosphor::dump::offload::requestOffload(file, id, std::move(uri));
-    offloaded(true);
+    const auto previousUri = offloadUri();
+    try
+    {
+        if (status() != OperationStatus::Completed || file.empty())
+            throw sdbusplus::xyz::openbmc_project::Common::Error::Unavailable{};
+        phosphor::dump::offload::requestOffload(file, id, uri);
+        // The common acknowledged-Offloaded setter calls our persistState
+        // before publication. Include the URI in that same prospective record.
+        phosphor::dump::EntryIfaces::offloadUri(uri, true);
+        // URI and acknowledgement are one prospective transaction, even for
+        // a repeated offload. Two independent writes could commit URI2 and
+        // then incorrectly restore URI1 after a later pre-write failure.
+        if (uri != previousUri)
+            offloadNeedsConfirmation = true;
+        offloaded(true);
+        phosphor::dump::EntryIfaces::offloadUri(previousUri, true);
+        phosphor::dump::EntryIfaces::offloadUri(std::move(uri));
+    }
+    catch (const sdbusplus::exception::generated_exception&)
+    {
+        if (lastPersistenceResult != PersistenceResult::durabilityUnknown)
+            phosphor::dump::EntryIfaces::offloadUri(previousUri, true);
+        throw;
+    }
+    catch (const std::exception& error)
+    {
+        if (lastPersistenceResult != PersistenceResult::durabilityUnknown)
+            phosphor::dump::EntryIfaces::offloadUri(previousUri, true);
+        lg2::error("Cannot offload local dump {DUMP_ID}: {ERROR}", "DUMP_ID",
+                   id, "ERROR", error);
+        throw sdbusplus::xyz::openbmc_project::Common::Error::Unavailable{};
+    }
+}
+
+nlohmann::json Entry::snapshot(OperationStatus state,
+                               const std::filesystem::path& path,
+                               uint64_t fileSize, uint64_t completion) const
+{
+    return {{"version", 2},
+            {"dumpId", id},
+            {"status", Progress::convertOperationStatusToString(state)},
+            {"startTime", startTime()},
+            {"completedTime", completion},
+            {"originatorId", originatorId()},
+            {"originatorType",
+             Originated::convertOriginatorTypesToString(originatorType())},
+            {"pelid", pelid()},
+            {"fileName", path.filename().string()},
+            {"size", fileSize},
+            {"offloaded", offloaded()},
+            {"offloadUri", offloadUri()},
+            {"metadata", encodeMetadata(getMetadata())}};
 }
 
 void Entry::serialize()
 {
-    if (file.empty())
-    {
-        lg2::error("Cannot serialize OpenPOWER entry {DUMP_ID} without a file",
-                   "DUMP_ID", id);
-        return;
-    }
+    if (directory.empty())
+        throw std::runtime_error("dump has no reservation directory");
+    const auto result = persistState(status());
+    if (result == PersistenceResult::durabilityUnknown)
+        throw MetadataDurabilityError(
+            std::make_error_code(std::errc::io_error));
+    if (result != PersistenceResult::durable)
+        throw std::runtime_error("cannot commit dump reservation");
+}
 
-    phosphor::dump::Entry::serialize();
-
-    const auto metadataPath = getMetadataPath(file.parent_path());
+phosphor::dump::PersistenceResult Entry::persistState(
+    OperationStatus persistedStatus)
+{
     try
     {
-        std::ofstream stream(metadataPath, std::ios::binary);
-        if (!stream.is_open())
-        {
-            lg2::error("Failed to open OpenPOWER metadata {PATH}", "PATH",
-                       metadataPath);
-            return;
-        }
-
-        const auto metadata = getMetadata();
-        nlohmann::json json{{"version", OP_SERIALIZATION_VERSION},
-                            {"dumpId", id},
-                            {"pelid", pelid()}};
-
-        if (metadata.systemImpact.has_value())
-        {
-            json["systemImpact"] = metadata.systemImpact.value();
-        }
-        if (metadata.userChallenge.has_value())
-        {
-            json["userChallenge"] = metadata.userChallenge.value();
-        }
-        if (metadata.vspString.has_value())
-        {
-            json["vspString"] = metadata.vspString.value();
-        }
-        if (metadata.errorLogId.has_value())
-        {
-            json["errorLogId"] = metadata.errorLogId.value();
-        }
-        if (metadata.failingUnitId.has_value())
-        {
-            json["failingUnitId"] = metadata.failingUnitId.value();
-        }
-
-        stream << json.dump(4);
+        storage::writeJson(
+            directory / phosphor::dump::PRESERVE / OP_SERIAL_FILE,
+            snapshot(persistedStatus, file, size(), completedTime()));
+        return lastPersistenceResult = PersistenceResult::durable;
     }
-    catch (const std::exception& e)
+    catch (const MetadataDurabilityError& error)
     {
-        lg2::error("Failed to serialize OpenPOWER metadata {PATH}: {ERROR}",
-                   "PATH", metadataPath, "ERROR", e);
+        lg2::error("Dump record replaced; durability unconfirmed: {ERROR}",
+                   "ERROR", error);
+        return lastPersistenceResult = PersistenceResult::durabilityUnknown;
     }
+    catch (const std::exception& error)
+    {
+        lg2::error("Cannot persist dump state: {ERROR}", "ERROR", error);
+        return lastPersistenceResult = PersistenceResult::notCommitted;
+    }
+}
+
+void Entry::applyFile(uint64_t timeStamp, uint64_t fileSize,
+                      const std::filesystem::path& filePath)
+{
+    file = filePath;
+    size(fileSize, !published);
+    elapsed(timeStamp, !published);
+    completedTime(timeStamp, !published);
+    prepareCompletion();
+    // Readiness is the final externally visible transition.
+    phosphor::dump::EntryIfaces::status(OperationStatus::Completed, !published);
+}
+
+void Entry::update(uint64_t timeStamp, uint64_t fileSize,
+                   const std::filesystem::path& filePath)
+{
+    if (status() == OperationStatus::Completed)
+    {
+        if (file != filePath || size() != fileSize ||
+            completedTime() != timeStamp)
+            throw std::runtime_error(
+                "completed entry already owns a different artifact");
+        return;
+    }
+    if (filePath.parent_path() != directory)
+        throw std::runtime_error("dump file is outside its reservation");
+    // The durable record, including a valid final artifact, precedes all
+    // Completed observers. A failed write leaves the prior live state intact.
+    storage::syncFile(filePath, fileSize);
+    storage::syncDirectory(directory);
+    storage::writeJson(
+        directory / phosphor::dump::PRESERVE / OP_SERIAL_FILE,
+        snapshot(OperationStatus::Completed, filePath, fileSize, timeStamp));
+    applyFile(timeStamp, fileSize, filePath);
+}
+
+void Entry::restoreFile(uint64_t timeStamp, uint64_t fileSize,
+                        const std::filesystem::path& filePath)
+{
+    if (startTime() == 0)
+        startTime(timeStamp, true);
+    applyFile(timeStamp, fileSize, filePath);
 }
 
 void Entry::deserialize(const std::filesystem::path& dumpPath)
 {
-    phosphor::dump::Entry::deserialize(dumpPath);
-
-    const auto metadataPath = getMetadataPath(dumpPath);
-    if (!std::filesystem::exists(metadataPath))
+    directory = dumpPath;
+    auto applyCommon = [this](const std::optional<LegacyCommon>& common) {
+        if (common)
+        {
+            originatorId(common->originator, true);
+            originatorType(common->originatorType, true);
+            startTime(common->startTime, true);
+            offloaded(common->offloaded, true);
+        }
+    };
+    const auto path = directory / phosphor::dump::PRESERVE / OP_SERIAL_FILE;
+    if (!std::filesystem::exists(std::filesystem::symlink_status(path)))
     {
+        applyCommon(readLegacyCommon(dumpPath, id));
         return;
     }
-
-    try
+    const auto value = storage::readJson(path);
+    storage::syncFile(path, std::filesystem::file_size(path));
+    storage::syncDirectory(path.parent_path());
+    storage::syncDirectory(directory);
+    if (storage::unsignedValue(value, "dumpId", UINT32_MAX) != id)
+        throw std::runtime_error("dump metadata identifier mismatch");
+    const auto version = storage::unsignedValue(value, "version", UINT32_MAX);
+    if (version == OP_SERIALIZATION_VERSION)
     {
-        std::ifstream stream(metadataPath, std::ios::binary);
-        if (!stream.is_open())
-        {
-            lg2::error("Failed to open OpenPOWER metadata {PATH}", "PATH",
-                       metadataPath);
-            return;
-        }
-
-        nlohmann::json json;
-        stream >> json;
-
-        if (json.at("version").get<uint32_t>() != OP_SERIALIZATION_VERSION)
-        {
-            lg2::error("Unsupported OpenPOWER metadata version in {PATH}",
-                       "PATH", metadataPath);
-            return;
-        }
-
-        const auto storedId = json.at("dumpId").get<uint32_t>();
-        if (storedId != id)
-        {
-            lg2::error(
-                "OpenPOWER metadata ID {STORED_ID} does not match {DUMP_ID}",
-                "STORED_ID", storedId, "DUMP_ID", id);
-            return;
-        }
-
-        pelid(json.value("pelid", uint32_t{0}));
-        if (!json.contains("pelid") && json.contains("errorLogId"))
-        {
-            const auto eid = json.at("errorLogId").get<uint64_t>();
-            if (eid <= UINT32_MAX)
-            {
-                pelid(static_cast<uint32_t>(eid));
-            }
-        }
-
-        EntryMetadata metadata;
-        if (json.contains("systemImpact"))
-        {
-            metadata.systemImpact = json.at("systemImpact").get<uint32_t>();
-        }
-        if (json.contains("userChallenge"))
-        {
-            metadata.userChallenge =
-                json.at("userChallenge").get<std::string>();
-        }
-        if (json.contains("vspString"))
-        {
-            metadata.vspString = json.at("vspString").get<std::string>();
-        }
-        if (json.contains("errorLogId"))
-        {
-            metadata.errorLogId = json.at("errorLogId").get<uint64_t>();
-        }
-        if (json.contains("failingUnitId"))
-        {
-            metadata.failingUnitId = json.at("failingUnitId").get<uint64_t>();
-        }
-
+        const auto metadata = decodeMetadata(value);
+        const auto association = static_cast<uint32_t>(
+            value.contains("pelid")
+                ? storage::unsignedValue(value, "pelid", UINT32_MAX)
+                : metadata.errorLogId.value_or(0));
+        const auto common = readLegacyCommon(dumpPath, id);
+        applyCommon(common);
         restoreMetadata(metadata);
+        pelid(association, true);
+        return;
     }
-    catch (const std::exception& e)
+    if (version != 2)
+        throw std::runtime_error("unsupported dump metadata version");
+    const auto state = Progress::convertOperationStatusFromString(
+        value.at("status").get<std::string>());
+    const auto requestTime = storage::unsignedValue(value, "startTime");
+    if (requestTime == 0)
+        throw std::runtime_error("missing original request timestamp");
+    const auto name = value.at("fileName").get<std::string>();
+    if (!name.empty() && std::filesystem::path(name).filename() != name)
+        throw std::runtime_error("invalid persisted dump filename");
+    std::optional<storage::DumpFile> details;
+    if (state == OperationStatus::Completed)
     {
-        lg2::error("Failed to deserialize OpenPOWER metadata {PATH}: {ERROR}",
-                   "PATH", metadataPath, "ERROR", e);
+        details = storage::parseDumpFile(directory / name);
+        if (!details || details->id != id ||
+            details->size != storage::unsignedValue(value, "size") ||
+            details->timestamp !=
+                storage::unsignedValue(value, "completedTime"))
+            throw std::runtime_error(
+                "committed dump artifact does not match metadata");
     }
-}
+    else if (!name.empty() || storage::unsignedValue(value, "size") != 0)
+        throw std::runtime_error(
+            "pending record contains a completed artifact");
 
+    // Decode every scalar and enum before mutating any generated property.
+    const auto originator = value.at("originatorId").get<std::string>();
+    const auto origin = Originated::convertOriginatorTypesFromString(
+        value.at("originatorType").get<std::string>());
+    const auto association = static_cast<uint32_t>(
+        storage::unsignedValue(value, "pelid", UINT32_MAX));
+    const auto metadata = decodeMetadata(value.at("metadata"));
+    const auto uri = value.value("offloadUri", std::string{});
+    const auto acknowledged = value.value("offloaded", false);
+    originatorId(originator, true);
+    originatorType(origin, true);
+    startTime(requestTime, true);
+    pelid(association, true);
+    restoreMetadata(metadata);
+    offloadUri(uri, true);
+    offloaded(acknowledged, true);
+    if (details)
+        applyFile(details->timestamp, details->size, details->path);
+    else
+        phosphor::dump::EntryIfaces::status(state, true);
+    recordRestored = true;
+}
 } // namespace openpower::dump

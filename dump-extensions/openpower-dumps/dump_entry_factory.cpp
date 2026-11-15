@@ -134,9 +134,8 @@ std::unique_ptr<phosphor::dump::Entry> DumpEntryFactory::createSystemDumpEntry(
     }
 
     return std::make_unique<system::Entry>(
-        bus, objPath.c_str(), id, timeStamp, 0,
-        dumpParams.status, dumpParams.originatorId,
-        dumpParams.originatorType, mgr,
+        bus, objPath.c_str(), id, timeStamp, 0, dumpParams.status,
+        dumpParams.originatorId, dumpParams.originatorType, mgr,
         static_cast<uint32_t>(dumpParams.eid.value_or(0)));
 }
 
@@ -160,8 +159,7 @@ std::unique_ptr<phosphor::dump::Entry>
         createsNonDisruptiveSystemDump(dumpParams.vspString))
     {
         return std::make_unique<system::Entry>(
-            bus, objPath.c_str(), id, timeStamp, 0,
-            dumpParams.status,
+            bus, objPath.c_str(), id, timeStamp, 0, dumpParams.status,
             dumpParams.originatorId, dumpParams.originatorType,
             system::SystemImpact::NonDisruptive,
             dumpParams.userChallenge.value_or(""), mgr,
@@ -172,9 +170,8 @@ std::unique_ptr<phosphor::dump::Entry>
         bus, objPath.c_str(), id, timeStamp, 0,
         dumpParams.vspString.value_or(""),
         dumpParams.userChallenge.value_or(""), dumpParams.acfPath.value_or(""),
-        dumpParams.status, dumpParams.originatorId,
-        dumpParams.originatorType, mgr,
-        static_cast<uint32_t>(dumpParams.eid.value_or(0)));
+        dumpParams.status, dumpParams.originatorId, dumpParams.originatorType,
+        mgr, static_cast<uint32_t>(dumpParams.eid.value_or(0)));
 }
 
 std::unique_ptr<phosphor::dump::Entry>

@@ -8,6 +8,7 @@
 #include <com/ibm/Dump/Entry/Hostboot/server.hpp>
 #include <com/ibm/Dump/Entry/Resource/server.hpp>
 #include <com/ibm/Dump/Entry/SBE/server.hpp>
+#include <nlohmann/json.hpp>
 #include <org/open_power/Logging/PEL/PELID/server.hpp>
 #include <sdbusplus/bus.hpp>
 #include <sdbusplus/server/object.hpp>
@@ -32,6 +33,9 @@ struct EntryMetadata
     std::optional<std::string> vspString;
     std::optional<uint64_t> errorLogId;
     std::optional<uint64_t> failingUnitId;
+    std::optional<std::string> acfPath;
+    std::optional<std::string> dumpFilesPath;
+    std::optional<std::string> sbeTrigger;
 };
 
 /** @class Entry
@@ -83,6 +87,10 @@ class Entry : public virtual phosphor::dump::Entry, public PELIDIntf
         PELIDIntf(bus, objPath.c_str(), PELIDIntf::action::defer_emit)
     {}
 
+    using phosphor::dump::Entry::status;
+    phosphor::dump::OperationStatus status(
+        phosphor::dump::OperationStatus value) override;
+
     /** @brief Delete the local dump and its D-Bus entry. */
     void delete_() override;
 
@@ -95,24 +103,29 @@ class Entry : public virtual phosphor::dump::Entry, public PELIDIntf
     /** @brief Restore common and OpenPOWER-specific properties. */
     void deserialize(const std::filesystem::path& dumpPath) override;
 
-    /** @brief Complete an entry after its dump file is written locally.
-     *  @param[in] timeStamp Dump completion timestamp.
-     *  @param[in] fileSize Dump file size.
-     *  @param[in] filePath Dump file path.
-     */
-    void update(uint64_t timeStamp, uint64_t fileSize,
-                const std::filesystem::path& filePath)
+    /** @brief Set the storage reservation before initial persistence. */
+    void setDirectory(std::filesystem::path directoryValue)
     {
-        complete(timeStamp, fileSize, filePath);
-        serialize();
+        directory = std::move(directoryValue);
     }
 
-    /** @brief Restore completed file properties without reserializing. */
+    /** @brief Commit the file and all metadata before publishing Completed. */
+    void update(uint64_t timeStamp, uint64_t fileSize,
+                const std::filesystem::path& filePath);
+
+    /** @brief Restore legacy completed files without collection replay. */
     void restoreFile(uint64_t timeStamp, uint64_t fileSize,
-                     const std::filesystem::path& filePath)
+                     const std::filesystem::path& filePath);
+
+    /** @brief Whether a complete versioned reservation was restored. */
+    bool restoredRecord() const
     {
-        complete(timeStamp, fileSize, filePath);
+        return recordRestored;
     }
+
+    /** @brief Persist current state with a caller-supplied terminal status. */
+    phosphor::dump::PersistenceResult persistState(
+        phosphor::dump::OperationStatus persistedStatus) override;
 
   protected:
     /** @brief Return properties owned by the derived dump interface. */
@@ -124,16 +137,17 @@ class Entry : public virtual phosphor::dump::Entry, public PELIDIntf
     /** @brief Apply properties owned by the derived dump interface. */
     virtual void restoreMetadata(const EntryMetadata& /*metadata*/) {}
 
+    virtual void prepareCompletion() {}
+
   private:
-    void complete(uint64_t timeStamp, uint64_t fileSize,
-                  const std::filesystem::path& filePath)
-    {
-        file = filePath;
-        elapsed(timeStamp);
-        size(fileSize);
-        status(OperationStatus::Completed);
-        completedTime(timeStamp);
-    }
+    bool stateNeedsConfirmation = false;
+    std::filesystem::path directory;
+    bool recordRestored = false;
+    nlohmann::json snapshot(phosphor::dump::OperationStatus state,
+                            const std::filesystem::path& path,
+                            uint64_t fileSize, uint64_t completion) const;
+    void applyFile(uint64_t timeStamp, uint64_t fileSize,
+                   const std::filesystem::path& filePath);
 };
 
 namespace system
@@ -163,7 +177,8 @@ class Entry : public virtual openpower::dump::Entry, public virtual SystemIntf
           originatorTypes originatorType, phosphor::dump::Manager& parent,
           uint32_t eid = 0) :
         Entry(bus, objPath, dumpId, timeStamp, fileSize, status, originatorId,
-              originatorType, SystemImpact::Disruptive, std::string(), parent, eid)
+              originatorType, SystemImpact::Disruptive, std::string(), parent,
+              eid)
     {}
 
     Entry(sdbusplus::bus_t& bus, const std::string& objPath, uint32_t dumpId,
@@ -180,11 +195,10 @@ class Entry : public virtual openpower::dump::Entry, public virtual SystemIntf
                                originatorType, parent),
         SystemIntf(bus, objPath.c_str(), SystemIntf::action::defer_emit)
     {
-        sourceDumpId(INVALID_SOURCE_ID);
-        pelid(eid);
-        systemImpact(impact);
-        userChallenge(std::move(userChallengeValue));
-        this->SystemIntf::emit_object_added();
+        sourceDumpId(INVALID_SOURCE_ID, true);
+        pelid(eid, true);
+        systemImpact(impact, true);
+        userChallenge(std::move(userChallengeValue), true);
     }
 
     /** @brief Construct a restored System entry without InterfacesAdded. */
@@ -197,8 +211,8 @@ class Entry : public virtual openpower::dump::Entry, public virtual SystemIntf
         openpower::dump::Entry(bus, objPath, dumpId, parent),
         SystemIntf(bus, objPath.c_str(), SystemIntf::action::defer_emit)
     {
-        sourceDumpId(INVALID_SOURCE_ID);
-        systemImpact(SystemImpact::Disruptive);
+        sourceDumpId(INVALID_SOURCE_ID, true);
+        systemImpact(SystemImpact::Disruptive, true);
     }
 
   protected:
@@ -215,11 +229,11 @@ class Entry : public virtual openpower::dump::Entry, public virtual SystemIntf
         if (metadata.systemImpact.has_value())
         {
             systemImpact(
-                static_cast<SystemImpact>(metadata.systemImpact.value()));
+                static_cast<SystemImpact>(metadata.systemImpact.value()), true);
         }
         if (metadata.userChallenge.has_value())
         {
-            userChallenge(metadata.userChallenge.value());
+            userChallenge(metadata.userChallenge.value(), true);
         }
     }
 };
@@ -259,12 +273,11 @@ class Entry : public virtual openpower::dump::Entry, public virtual ResourceIntf
                                originatorType, parent),
         ResourceIntf(bus, objPath.c_str(), ResourceIntf::action::defer_emit)
     {
-        sourceDumpId(INVALID_SOURCE_ID);
-        pelid(eid);
-        vspString(std::move(vspSelector));
-        userChallenge(std::move(userChallengeValue));
-        acfPath(std::move(acfPathValue));
-        this->ResourceIntf::emit_object_added();
+        sourceDumpId(INVALID_SOURCE_ID, true);
+        pelid(eid, true);
+        vspString(std::move(vspSelector), true);
+        userChallenge(std::move(userChallengeValue), true);
+        acfPath(std::move(acfPathValue), true);
     }
 
     /** @brief Construct a restored Resource entry without InterfacesAdded. */
@@ -277,7 +290,7 @@ class Entry : public virtual openpower::dump::Entry, public virtual ResourceIntf
         openpower::dump::Entry(bus, objPath, dumpId, parent),
         ResourceIntf(bus, objPath.c_str(), ResourceIntf::action::defer_emit)
     {
-        sourceDumpId(INVALID_SOURCE_ID);
+        sourceDumpId(INVALID_SOURCE_ID, true);
     }
 
   protected:
@@ -286,18 +299,26 @@ class Entry : public virtual openpower::dump::Entry, public virtual ResourceIntf
         EntryMetadata metadata;
         metadata.userChallenge = userChallenge();
         metadata.vspString = vspString();
+        metadata.acfPath = acfPath();
         return metadata;
+    }
+
+    void prepareCompletion() override
+    {
+        dumpRequestStatus(HostResponse::Success, !published);
     }
 
     void restoreMetadata(const EntryMetadata& metadata) override
     {
+        if (metadata.acfPath)
+            acfPath(*metadata.acfPath, true);
         if (metadata.userChallenge.has_value())
         {
-            userChallenge(metadata.userChallenge.value());
+            userChallenge(metadata.userChallenge.value(), true);
         }
         if (metadata.vspString.has_value())
         {
-            vspString(metadata.vspString.value());
+            vspString(metadata.vspString.value(), true);
         }
     }
 };
@@ -336,9 +357,8 @@ class Entry : public virtual openpower::dump::Entry, public virtual HostbootIntf
                                status, originatorId, originatorType, parent),
         HostbootIntf(bus, objPath.c_str(), HostbootIntf::action::defer_emit)
     {
-        errorLogId(errorLogIdValue);
-        pelid(static_cast<uint32_t>(errorLogIdValue));
-        this->HostbootIntf::emit_object_added();
+        errorLogId(errorLogIdValue, true);
+        pelid(static_cast<uint32_t>(errorLogIdValue), true);
     }
 
     /** @brief Construct a restored Hostboot entry without InterfacesAdded. */
@@ -364,7 +384,7 @@ class Entry : public virtual openpower::dump::Entry, public virtual HostbootIntf
     {
         if (metadata.errorLogId.has_value())
         {
-            errorLogId(metadata.errorLogId.value());
+            errorLogId(metadata.errorLogId.value(), true);
         }
     }
 };
@@ -403,10 +423,9 @@ class Entry : public virtual openpower::dump::Entry, public virtual HardwareIntf
                                status, originatorId, originatorType, parent),
         HardwareIntf(bus, objPath.c_str(), HardwareIntf::action::defer_emit)
     {
-        errorLogId(errorLogIdValue);
-        pelid(static_cast<uint32_t>(errorLogIdValue));
-        failingUnitId(failingUnitIdValue);
-        this->HardwareIntf::emit_object_added();
+        errorLogId(errorLogIdValue, true);
+        pelid(static_cast<uint32_t>(errorLogIdValue), true);
+        failingUnitId(failingUnitIdValue, true);
     }
 
     /** @brief Construct a restored Hardware entry without InterfacesAdded. */
@@ -433,11 +452,11 @@ class Entry : public virtual openpower::dump::Entry, public virtual HardwareIntf
     {
         if (metadata.errorLogId.has_value())
         {
-            errorLogId(metadata.errorLogId.value());
+            errorLogId(metadata.errorLogId.value(), true);
         }
         if (metadata.failingUnitId.has_value())
         {
-            failingUnitId(metadata.failingUnitId.value());
+            failingUnitId(metadata.failingUnitId.value(), true);
         }
     }
 };
@@ -496,19 +515,17 @@ class Entry : public virtual openpower::dump::Entry, public virtual SBEIntf
                                status, originatorId, originatorType, parent),
         SBEIntf(bus, objPath.c_str(), SBEIntf::action::defer_emit)
     {
-        errorLogId(errorLogIdValue);
-        pelid(static_cast<uint32_t>(errorLogIdValue));
-        failingUnitId(failingUnitIdValue);
+        errorLogId(errorLogIdValue, true);
+        pelid(static_cast<uint32_t>(errorLogIdValue), true);
+        failingUnitId(failingUnitIdValue, true);
         if (dumpFilesPathValue.has_value())
         {
-            dumpFilesPath(*dumpFilesPathValue);
+            dumpFilesPath(*dumpFilesPathValue, true);
         }
         if (triggerType.has_value())
         {
-            sbeDumpTriggerType(*triggerType);
+            sbeDumpTriggerType(*triggerType, true);
         }
-
-        this->SBEIntf::emit_object_added();
     }
 
     /** @brief Construct a restored SBE entry without InterfacesAdded. */
@@ -528,18 +545,28 @@ class Entry : public virtual openpower::dump::Entry, public virtual SBEIntf
         EntryMetadata metadata;
         metadata.errorLogId = errorLogId();
         metadata.failingUnitId = failingUnitId();
+        metadata.dumpFilesPath = dumpFilesPath();
+        metadata.sbeTrigger = sdbusplus::common::com::ibm::dump::Create::
+            convertSBEDumpTriggerTypeToString(sbeDumpTriggerType());
         return metadata;
     }
 
     void restoreMetadata(const EntryMetadata& metadata) override
     {
+        if (metadata.dumpFilesPath)
+            dumpFilesPath(*metadata.dumpFilesPath, true);
+        if (metadata.sbeTrigger)
+            sbeDumpTriggerType(
+                sdbusplus::common::com::ibm::dump::Create::
+                    convertSBEDumpTriggerTypeFromString(*metadata.sbeTrigger),
+                true);
         if (metadata.errorLogId.has_value())
         {
-            errorLogId(metadata.errorLogId.value());
+            errorLogId(metadata.errorLogId.value(), true);
         }
         if (metadata.failingUnitId.has_value())
         {
-            failingUnitId(metadata.failingUnitId.value());
+            failingUnitId(metadata.failingUnitId.value(), true);
         }
     }
 };
