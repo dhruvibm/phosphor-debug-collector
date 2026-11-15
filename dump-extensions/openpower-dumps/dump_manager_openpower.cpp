@@ -16,6 +16,12 @@ namespace openpower::dump
 {
 namespace
 {
+constexpr auto collectionInterfaceName = "org.open_power.Dump.Collection";
+const sdbusplus::vtable_t collectionVtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_SIGNAL("Requested", "o", 0),
+    SD_BUS_VTABLE_END,
+};
 constexpr uint32_t watchMask = IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO |
                                IN_DELETE_SELF | IN_MOVE_SELF | IN_Q_OVERFLOW;
 constexpr uint64_t retryInterval = 5 * 1000000;
@@ -25,10 +31,14 @@ Manager::Manager(sdbusplus::bus_t& bus, const phosphor::dump::EventPtr& event,
                  const char* path, const std::string& baseEntryPath,
                  const std::filesystem::path& filePath) :
     OpDumpIfaces(bus, path), phosphor::dump::Manager(bus, path, baseEntryPath),
+    collectionInterface(bus, path, collectionInterfaceName, collectionVtable,
+                        this),
     eventLoop(sd_event_ref(event.get())), dumpRoot(filePath),
     dumpWatch(eventLoop, IN_NONBLOCK, watchMask, EPOLLIN, dumpRoot,
               [this](const UserMap& events) { observe(events); })
-{}
+{
+    collectionInterface.emit_added();
+}
 
 Manager::~Manager()
 {
@@ -198,6 +208,26 @@ sdbusplus::object_path Manager::createDump(
                        error);
         }
         position->second->publish();
+        if (position->second->status() ==
+            phosphor::dump::OperationStatus::InProgress)
+        {
+            // A new collection request is distinct from object discovery.
+            // Restoration and entry-only registration never emit this signal.
+            try
+            {
+                auto requested = collectionInterface.new_signal("Requested");
+                requested.append(sdbusplus::object_path(
+                    baseEntryPath + "/" + std::format("{:08X}", id)));
+                requested.signal_send();
+            }
+            catch (const std::exception& error)
+            {
+                // The entry is already durable and public. A best-effort
+                // notification failure cannot undo its allocated identity.
+                lg2::error("Cannot notify collector for {DUMP_ID}: {ERROR}",
+                           "DUMP_ID", id, "ERROR", error);
+            }
+        }
         return baseEntryPath + "/" + std::format("{:08X}", id);
     }
     catch (const sdbusplus::exception::generated_exception&)

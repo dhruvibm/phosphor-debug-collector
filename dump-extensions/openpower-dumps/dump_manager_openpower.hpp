@@ -5,6 +5,7 @@
 #include "watch.hpp"
 
 #include <sdbusplus/bus.hpp>
+#include <sdbusplus/server/interface.hpp>
 #include <sdbusplus/server/object.hpp>
 #include <xyz/openbmc_project/Dump/Create/server.hpp>
 
@@ -46,6 +47,7 @@ class Manager :
     void reconcile();
     void observe(const UserMap& events);
     void scheduleRetry();
+    sdbusplus::server::interface_t collectionInterface;
     phosphor::dump::EventPtr eventLoop;
     std::filesystem::path dumpRoot;
     Watch dumpWatch;
