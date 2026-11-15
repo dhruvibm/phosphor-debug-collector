@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # config: 1 1
-# @brief: Move user initialized core file to the dreport packaging.
+# @brief: Copy the core and defer source removal until packaging succeeds.
 #
 
 # shellcheck source=tools/dreport.d/include.d/functions
@@ -13,7 +13,12 @@ if [ -z "$optional_path" ]; then
     exit
 fi
 
-# Remove the file from optional_path after successful copy
-if add_copy_file "$optional_path" "$desc"; then
-    rm "$optional_path"
+# Only a stable regular source can be removed later. Other inputs can still
+# be copied, but remain available to their producer.
+before=$(cleanup_file_identity "$optional_path") || before=""
+if add_copy_file "$optional_path" "$desc" && [ -n "$before" ]; then
+    if ! defer_source_cleanup "$optional_path" "$before" \
+        "$name_dir/${optional_path##*/}"; then
+        log_warning "Retaining core source because its copy could not be verified"
+    fi
 fi

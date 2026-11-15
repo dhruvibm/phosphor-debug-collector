@@ -38,7 +38,7 @@ esac
 # @param $1 Output file path (without extension)
 # @param $2 Source directory (parent dir for -C)
 # @param $3 Base name to archive
-# @return Sets ARCHIVE_PATH to the created archive path
+# @return 0 and sets ARCHIVE_PATH on success; nonzero on failure
 function create_archive()
 {
     local output_base="$1"
@@ -46,16 +46,133 @@ function create_archive()
     local base_name="$3"
     local archive_file="${output_base}.${ARCHIVE_EXT}"
 
+    ARCHIVE_PATH=""
     case "${DUMP_COMPRESSION:-xz}" in
         zstd)
-            tar -cf - -C "$src_dir" "$base_name" | zstd > "$archive_file"
+            # Detect a failed tar even when the compressor exits successfully.
+            if ! (set -o pipefail
+                tar -cf - -C "$src_dir" "$base_name" | zstd > "$archive_file")
+            then
+                rm -f "$archive_file"
+                return "$INTERNAL_FAILURE"
+            fi
             ;;
         *)
-            tar ${TAR_COMPRESS_FLAG} -cf "$archive_file" -C "$src_dir" "$base_name"
+            if ! tar "${TAR_COMPRESS_FLAG}" -cf "$archive_file" \
+                -C "$src_dir" "$base_name"; then
+                rm -f "$archive_file"
+                return "$INTERNAL_FAILURE"
+            fi
             ;;
     esac
 
     ARCHIVE_PATH="$archive_file"
+    return "$SUCCESS"
+}
+
+# @brief Clean only this process's private scratch, preserving a sole core copy.
+function cleanup_job()
+{
+    local copy current recovered recovery_parent item child keep=""
+    [ -n "${dreport_job_dir:-}" ] || return 0
+    copy="$name_dir/${dreport_core_source##*/}"
+    if [ -n "${dreport_core_source:-}" ] && [ -f "$copy" ] && [ ! -L "$copy" ]; then
+        current=$(cleanup_file_identity "$dreport_core_source") || current=""
+        if [ -z "$dreport_core_identity" ] || [ "$current" != "$dreport_core_identity" ]; then
+            # Never overwrite a changed producer file. Recover into a private
+            # sibling file; on ENOSPC or a read-only producer directory keep
+            # only the exceptional staged core instead of deleting its bytes.
+            recovery_parent="${dreport_core_source%/*}"
+            [ "$recovery_parent" != "$dreport_core_source" ] || recovery_parent="."
+            [ -n "$recovery_parent" ] || recovery_parent="/"
+            if recovered=$(mktemp -- "$recovery_parent/.dreport-core-recovered.XXXXXX") && \
+                cp -- "$copy" "$recovered" && cmp -s -- "$copy" "$recovered"; then
+                echo "Core recovery: original cannot be verified; staged bytes recovered at $recovered" >&2
+            else
+                [ -z "${recovered:-}" ] || rm -f -- "$recovered"
+                keep="$copy"
+                echo "Core recovery: cannot write recovery file; retaining sole staged core at $copy" >&2
+            fi
+        fi
+    fi
+    if [ -z "$keep" ]; then
+        rm -rf -- "$dreport_job_dir"
+        return
+    fi
+    # No producer bytes remain elsewhere: discard logs/partial archives and
+    # control files, retaining only the exceptional core in this private job.
+    for item in "$dreport_job_dir"/* "$dreport_job_dir"/.[!.]* "$dreport_job_dir"/..?*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        if [ "$item" = "$name_dir" ] && [ ! -L "$item" ]; then
+            for child in "$item"/* "$item"/.[!.]* "$item"/..?*; do
+                [ -e "$child" ] || [ -L "$child" ] || continue
+                [ "$child" = "$keep" ] || rm -rf -- "$child"
+            done
+        else
+            rm -rf -- "$item"
+        fi
+    done
+}
+
+# @brief Fingerprint a regular cleanup candidate without following a symlink.
+# Include subsecond modification and change times; reading a file may change its
+# access time, which is deliberately excluded.
+function cleanup_file_identity()
+{
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    stat -c '%d:%i:%f:%s:%y:%z' -- "$1"
+}
+
+# @brief Register a stable, byte-identical source copy for deferred cleanup.
+# The engine owns this private queue outside the collection directory. NUL
+# delimiters preserve every valid filename, including embedded newlines.
+function defer_source_cleanup()
+{
+    local source="$1" before="$2" copy="$3" copied after
+    [ -n "${dreport_cleanup_queue:-}" ] || return 1
+    copied=$(cleanup_file_identity "$copy") || return 1
+    cmp -s -- "$source" "$copy" || return 1
+    after=$(cleanup_file_identity "$source") || return 1
+    [ "$before" = "$after" ] || return 1
+    [ "$copied" = "$(cleanup_file_identity "$copy")" ] || return 1
+    printf '%s\0%s\0%s\0%s\0' "$source" "$before" "$copy" "$copied" \
+        >> "$dreport_cleanup_queue"
+}
+
+# @brief Approve cleanup only if no later plugin changed or removed the copy.
+function prepare_source_cleanup()
+{
+    local source original copy copied current
+    dreport_cleanup_paths=()
+    dreport_cleanup_identities=()
+    while IFS= read -r -d '' source && IFS= read -r -d '' original && \
+        IFS= read -r -d '' copy && IFS= read -r -d '' copied; do
+        current=$(cleanup_file_identity "$source") || continue
+        [ "$current" = "$original" ] || continue
+        current=$(cleanup_file_identity "$copy") || continue
+        [ "$current" = "$copied" ] || continue
+        dreport_cleanup_paths+=("$source")
+        dreport_cleanup_identities+=("$original")
+    done < "$dreport_cleanup_queue"
+}
+
+# @brief Remove unchanged originals only after packaging reports success.
+# A cleanup error must not turn an already published archive into a failure.
+function complete_source_cleanup()
+{
+    local index current
+    for index in "${!dreport_cleanup_paths[@]}"; do
+        current=$(cleanup_file_identity "${dreport_cleanup_paths[index]}") || continue
+        [ "$current" = "${dreport_cleanup_identities[index]}" ] || continue
+        rm -- "${dreport_cleanup_paths[index]}" || true
+    done
+}
+
+function discard_source_cleanup()
+{
+    if [ -n "${dreport_cleanup_queue:-}" ]; then
+        rm -f -- "$dreport_cleanup_queue"
+    fi
 }
 
 # @brief Execute the command and save the output into the dreport
@@ -90,14 +207,25 @@ function add_copy_file()
 {
     local file_name="$1"
     local desc="$2"
+    # Parameter expansion preserves trailing newlines, unlike $(basename ...).
+    local leaf="$file_name"
+    while [[ "$leaf" == */ ]]; do
+        leaf="${leaf%/}"
+    done
+    leaf="${leaf##*/}"
+    [ -n "$leaf" ] && [ "$leaf" != "." ] && [ "$leaf" != ".." ] || return "$RESOURCE_UNAVAILABLE"
+    local copied="$name_dir/$leaf"
 
-    if ! cp -Lr "$file_name" "$name_dir"; then
+    if ! cp -Lr -- "$file_name" "$name_dir"; then
         log_error "Failed to copy $desc $file_name"
-        # file_name is not empty, otherwise cp would have failed
-        rm -fr "${name_dir:?}/$file_name"
+        # A same-file copy can fail without creating a distinct destination.
+        # Never remove the original through its collection path in that case.
+        if [ ! "$file_name" -ef "$copied" ]; then
+            rm -fr -- "$copied"
+        fi
         return "$RESOURCE_UNAVAILABLE"
     fi
-    if check_size "$name_dir/$(basename "$file_name")"; then
+    if check_size "$copied"; then
         log_info "Copied $desc $file_name"
         return "$SUCCESS"
     else
@@ -158,7 +286,10 @@ function check_size()
     if [ $((size + cur_dump_size)) -gt "$dump_size" ]; then
         #Exceed the allowed limit,
         #tar and compress the files and check the size
-        create_archive "$name_dir" "$(dirname "$name_dir")" "$(basename "$name_dir")"
+        if ! create_archive "$name_dir" "$(dirname "$name_dir")" "$(basename "$name_dir")"; then
+            log_error "Could not estimate compressed size; retaining $source"
+            return "$RESOURCE_UNAVAILABLE"
+        fi
         size=$(stat -c%s "$ARCHIVE_PATH")
         if [ "$size" -gt "$dump_size" ]; then
             #Remove the the specific data from the name_dir and continue

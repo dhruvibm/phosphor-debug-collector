@@ -95,6 +95,13 @@ class Manager :
      */
     uint32_t captureDump(DumpTypes type, const std::string& path);
 
+    /** @brief Reconcile the final artifact after a worker exits.
+     *  A directory may have been created and fully written before the event
+     *  loop could install its child watch.
+     *  @param[in] id - The allocated dump identifier.
+     */
+    void reconcileEntry(uint32_t id);
+
     /** @brief Remove specified watch object pointer from the
      *        watch map and associated entry from the map.
      *        @param[in] path - unique identifier of the map
