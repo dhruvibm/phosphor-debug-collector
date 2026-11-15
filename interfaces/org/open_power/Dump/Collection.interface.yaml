@@ -1,0 +1,18 @@
+description: >
+    Distinguish a new OpenPOWER collection request from entry discovery and
+    restoration. Hosted alongside CreateDump on the OpenPOWER dump manager.
+
+signals:
+    - name: Requested
+      description: >
+          A new normal InProgress entry has been committed and published.
+          Restore, entry-only NotStarted registration, completion and property
+          updates do not emit this signal. Consumers must re-read current
+          entry properties and verify InProgress before collecting. Delivery
+          is best effort; a missed request remains pending for explicit
+          reconciliation, rather than automatic disruptive replay.
+      properties:
+          - name: Entry
+            type: object_path
+            description: >
+                The newly allocated entry with durable original metadata.

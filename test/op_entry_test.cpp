@@ -4,6 +4,7 @@
 #include "dump-extensions/openpower-dumps/openpower_dump_entry.hpp"
 #include "dump_actions.hpp"
 #include "fsync_fault.hpp"
+#include "op_dump_test_provider.hpp"
 
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -718,6 +719,174 @@ TEST_F(Entries, RestoredInterfacesAddedContainsCompleteStateExactlyOnce)
     EXPECT_EQ(std::get<uint64_t>(
                   properties.at("xyz.openbmc_project.Dump.Entry").at("Size")),
               17);
+}
+
+TEST_F(Entries, OnlyNewNormalCreationRequestsCollectionAfterPublication)
+{
+    dump_test::Provider provider(dump_test::Reply::allow);
+    auto observer = sdbusplus::bus::new_bus();
+    using Property = std::variant<uint32_t, uint64_t, bool, std::string>;
+    using Interfaces = std::map<std::string, std::map<std::string, Property>>;
+    std::map<std::string, Interfaces> snapshots;
+    std::vector<std::string> order;
+    std::vector<std::string> requests;
+    sdbusplus::bus::match_t added(
+        observer,
+        "type='signal',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'",
+        [&](sdbusplus::message_t& message) {
+            sdbusplus::object_path path;
+            Interfaces properties;
+            message.read(path, properties);
+            if (path.str.starts_with("/xyz/openbmc_project/dump/system/entry/"))
+            {
+                order.push_back("Added");
+                snapshots[path.str] = std::move(properties);
+            }
+        });
+    sdbusplus::bus::match_t requested(
+        observer,
+        "type='signal',interface='org.open_power.Dump.Collection',member='Requested',path='/xyz/openbmc_project/dump/system'",
+        [&](sdbusplus::message_t& message) {
+            sdbusplus::object_path entry;
+            message.read(entry);
+            order.push_back("Requested");
+            requests.push_back(entry.str);
+            // The entry must already be announced with its original request
+            // properties and durable reservation when consumers see this event.
+            EXPECT_TRUE(snapshots.contains(entry.str));
+            const auto& properties = snapshots.at(entry.str);
+            const auto start = std::get<uint64_t>(
+                properties.at("xyz.openbmc_project.Common.Progress")
+                    .at("StartTime"));
+            EXPECT_GT(start, 0);
+            EXPECT_EQ(
+                std::get<std::string>(
+                    properties.at("xyz.openbmc_project.Common.Progress")
+                        .at("Status")),
+                "xyz.openbmc_project.Common.Progress.OperationStatus.InProgress");
+            EXPECT_EQ(std::get<uint32_t>(
+                          properties.at("org.open_power.Logging.PEL.PELID")
+                              .at("PELID")),
+                      42);
+            const auto record = storage::readJson(
+                root / std::filesystem::path(entry.str).filename() /
+                ".preserve" / OP_SERIAL_FILE);
+            EXPECT_EQ(record.at("startTime"), start);
+            EXPECT_EQ(
+                record.at("status"),
+                "xyz.openbmc_project.Common.Progress.OperationStatus.InProgress");
+            EXPECT_EQ(record.at("fileName"), "");
+        });
+    auto current = manager();
+    phosphor::dump::DumpCreateParams params{{typeKey, std::string(systemType)},
+                                            {eidKey, uint64_t{42}}};
+    const auto id = create(*current, params);
+    const auto object =
+        "/xyz/openbmc_project/dump/system/entry/" + std::format("{:08X}", id);
+    const auto start = current->at(id).startTime();
+    bus->flush();
+    drain(observer);
+    EXPECT_EQ(order, (std::vector<std::string>{"Added", "Requested"}));
+    EXPECT_EQ(requests, std::vector<std::string>{object});
+    EXPECT_EQ(provider.requests(), std::vector<std::string>{systemType});
+    current.reset();
+    order.clear();
+    snapshots.clear();
+    requests.clear();
+    auto restored = manager();
+    bus->flush();
+    drain(observer);
+    EXPECT_EQ(order, std::vector<std::string>{"Added"});
+    EXPECT_TRUE(requests.empty());
+    EXPECT_EQ(restored->at(id).status(), State::InProgress);
+    EXPECT_EQ(restored->at(id).startTime(), start);
+    // Writable progress does not constitute a new collection request.
+    restored->at(id).status(State::Failed);
+    restored->at(id).status(State::InProgress);
+    artifact(id, false);
+    pump();
+    bus->flush();
+    drain(observer);
+    EXPECT_EQ(restored->at(id).status(), State::Completed);
+    EXPECT_TRUE(requests.empty());
+    EXPECT_TRUE(provider.requests().empty());
+}
+
+TEST_F(Entries, StagedRegistrationsAndTheirLifecycleNeverRequestCollection)
+{
+    auto observer = sdbusplus::bus::new_bus();
+    unsigned requests{};
+    sdbusplus::bus::match_t requested(
+        observer,
+        "type='signal',interface='org.open_power.Dump.Collection',member='Requested',path='/xyz/openbmc_project/dump/system'",
+        [&](sdbusplus::message_t&) { ++requests; });
+    uint32_t system{};
+    uint32_t resource{};
+    {
+        auto current = manager();
+        system = create(*current, staged(false));
+        resource = create(*current, staged());
+        bus->flush();
+        drain(observer);
+        EXPECT_EQ(requests, 0);
+    }
+    auto restored = manager();
+    restored->at(system).status(State::InProgress);
+    restored->at(system).status(State::Failed);
+    restored->at(system).status(State::InProgress);
+    artifact(system, false);
+    artifact(resource, true);
+    pump();
+    ASSERT_EQ(restored->at(system).status(), State::Completed);
+    ASSERT_EQ(restored->at(resource).status(), State::Completed);
+    restored->at(system).offloaded(true);
+    bus->flush();
+    drain(observer);
+    EXPECT_EQ(requests, 0);
+}
+
+TEST_F(Entries, FailedNewReservationDoesNotPublishACollectionRequest)
+{
+    dump_test::Provider provider(dump_test::Reply::allow);
+    auto observer = sdbusplus::bus::new_bus();
+    unsigned requests{};
+    sdbusplus::bus::match_t requested(
+        observer,
+        "type='signal',interface='org.open_power.Dump.Collection',member='Requested'",
+        [&](sdbusplus::message_t&) { ++requests; });
+    auto current = manager();
+    const auto allocator = root / ".allocator.json";
+    std::filesystem::remove(allocator);
+    std::filesystem::create_directory(allocator);
+    phosphor::dump::DumpCreateParams params{{typeKey, std::string(systemType)}};
+    EXPECT_THROW(current->createDump(params), std::exception);
+    bus->flush();
+    drain(observer);
+    EXPECT_EQ(current->count(), 0);
+    EXPECT_EQ(requests, 0);
+}
+
+TEST_F(Entries, CollectionRequestInterfaceIsActuallyIntrospectable)
+{
+    auto current = manager();
+    const std::string service(bus->get_unique_name());
+    std::string xml;
+    runClient([&](sdbusplus::bus_t& client) {
+        auto method = client.new_method_call(
+            service.c_str(), "/xyz/openbmc_project/dump/system",
+            "org.freedesktop.DBus.Introspectable", "Introspect");
+        auto reply = client.call(method, 1000000);
+        reply.read(xml);
+    });
+    const auto begin =
+        xml.find("<interface name=\"org.open_power.Dump.Collection\">");
+    ASSERT_NE(begin, std::string::npos);
+    const auto end = xml.find("</interface>", begin);
+    ASSERT_NE(end, std::string::npos);
+    const auto collection = xml.substr(begin, end - begin);
+    EXPECT_NE(collection.find("<signal name=\"Requested\">"),
+              std::string::npos);
+    EXPECT_NE(collection.find("type=\"o\""), std::string::npos);
 }
 
 TEST_F(Entries, NewAndRestoredEntriesPublishBeforeAnyPropertyChanges)
