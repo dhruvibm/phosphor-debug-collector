@@ -653,6 +653,108 @@ TEST_F(Entries, RestoredInterfacesAddedContainsCompleteStateExactlyOnce)
               17);
 }
 
+TEST_F(Entries, NewAndRestoredEntriesPublishBeforeAnyPropertyChanges)
+{
+    auto observer = sdbusplus::bus::new_bus();
+    using Property = std::variant<uint32_t, uint64_t, bool, std::string>;
+    std::map<std::string, unsigned> announced;
+    std::map<std::string, std::string> lastChange;
+    unsigned earlyChanges{};
+    unsigned changes{};
+    sdbusplus::bus::match_t added(
+        observer,
+        "type='signal',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'",
+        [&](sdbusplus::message_t& message) {
+            sdbusplus::object_path path;
+            message.read(path);
+            if (path.str.starts_with("/xyz/openbmc_project/dump/system/entry/"))
+                ++announced[path.str];
+        });
+    sdbusplus::bus::match_t changed(
+        observer,
+        "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/xyz/openbmc_project/dump/system/entry'",
+        [&](sdbusplus::message_t& message) {
+            const std::string path(message.get_path());
+            if (!announced.contains(path))
+                ++earlyChanges;
+            ++changes;
+            std::string interface;
+            std::map<std::string, Property> properties;
+            std::vector<std::string> invalidated;
+            message.read(interface, properties, invalidated);
+            const auto status = properties.find("Status");
+            lastChange[path] =
+                status != properties.end() &&
+                        std::get<std::string>(status->second) ==
+                            "xyz.openbmc_project.Common.Progress.OperationStatus.Completed"
+                    ? "Completed"
+                    : "Other";
+        });
+    auto current = manager();
+    auto systemParams = staged(false);
+    systemParams[eidKey] = uint64_t{123};
+    systemParams
+        ["xyz.openbmc_project.Dump.Create.CreateParameters.OriginatorId"] =
+            std::string("new-originator");
+    const auto system = create(*current, systemParams);
+    auto resourceParams = staged();
+    resourceParams["com.ibm.Dump.Create.CreateParameters.VSPString"] =
+        std::string("processor");
+    resourceParams["com.ibm.Dump.Create.CreateParameters.Password"] =
+        std::string("challenge");
+    resourceParams["com.ibm.Dump.Create.CreateParameters.ACFPath"] =
+        std::string("/tmp/acf");
+    const auto resource = create(*current, resourceParams);
+    bus->flush();
+    drain(observer);
+    EXPECT_EQ(earlyChanges, 0);
+    EXPECT_EQ(changes, 0);
+    ASSERT_EQ(announced.size(), 2);
+    for (const auto& [path, count] : announced)
+        EXPECT_EQ(count, 1) << path;
+    artifact(system, false);
+    artifact(resource, true);
+    pump();
+    bus->flush();
+    drain(observer);
+    EXPECT_EQ(earlyChanges, 0);
+    EXPECT_GT(changes, 0);
+    for (const auto& [path, last] : lastChange)
+        EXPECT_EQ(last, "Completed") << path;
+    current.reset();
+
+    // Include the generic legacy metadata path, not only the new reservation.
+    const uint32_t legacy = 0xA0000011;
+    std::filesystem::create_directory(root / "A0000011");
+    artifact(legacy, false);
+    storage::writeJson(
+        root / "A0000011/.preserve/serialized_entry.json",
+        {{"version", 1},
+         {"dumpId", legacy},
+         {"originatorId", "legacy-originator"},
+         {"originatorType", phosphor::dump::originatorTypes::Internal},
+         {"startTime", uint64_t{42}}});
+    storage::writeJson(root / "A0000011/.preserve/openpower_entry.json",
+                       {{"version", 1},
+                        {"dumpId", legacy},
+                        {"pelid", 77},
+                        {"systemImpact", 1},
+                        {"userChallenge", "legacy"}});
+    announced.clear();
+    lastChange.clear();
+    earlyChanges = 0;
+    changes = 0;
+    auto restored = manager();
+    bus->flush();
+    drain(observer);
+    EXPECT_EQ(earlyChanges, 0);
+    EXPECT_EQ(changes, 0);
+    ASSERT_EQ(announced.size(), 3);
+    for (const auto& [path, count] : announced)
+        EXPECT_EQ(count, 1) << path;
+    EXPECT_EQ(restored->at(legacy).startTime(), 42);
+}
+
 TEST_F(Entries, LegacyMetadataAndArtifactsUpgradeWithoutLosingAssociation)
 {
     const uint32_t id = 0xA0000007;
