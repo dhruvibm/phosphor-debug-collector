@@ -141,6 +141,11 @@ openpower::dump::DumpParameters extractDumpParameters(
         throwInvalidArgument("ERROR_LOG_ID", "OUT_OF_RANGE");
     }
 
+    if (fid && *fid > std::numeric_limits<uint32_t>::max())
+    {
+        throwInvalidArgument("FAILING_UNIT_ID", "OUT_OF_RANGE");
+    }
+
     // This additive CreateParameters contract is paired with the PDI schema.
     // A literal keeps community-PDI compilation possible without fabricating
     // a generated enum; the accepted values use real Progress enum parsing.

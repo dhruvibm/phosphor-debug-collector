@@ -180,6 +180,13 @@ TEST(EntryParameters, RestrictedInitialStatus)
     params = {{typeKey, std::string(systemType)},
               {eidKey, uint64_t{0x100000000}}};
     EXPECT_THROW(util::extractDumpParameters(params), std::exception);
+    constexpr auto fidKey =
+        "com.ibm.Dump.Create.CreateParameters.FailingUnitId";
+    params = {{typeKey, std::string(systemType)},
+              {fidKey, uint64_t{0x100000000}}};
+    EXPECT_THROW(util::extractDumpParameters(params), std::exception);
+    params[fidKey] = uint64_t{UINT32_MAX};
+    EXPECT_EQ(util::extractDumpParameters(params).fid, uint64_t{UINT32_MAX});
 }
 
 TEST_F(Entries, PendingReservationPreservesTypeAssociationAndTimestamp)
@@ -249,6 +256,10 @@ TEST_F(Entries, UnsupportedAndIncompleteRequestsFailBeforePlatformAdmission)
               {"com.ibm.Dump.Create.CreateParameters.FailingUnitId",
                uint64_t{2}}},
              {{typeKey, std::string("com.ibm.Dump.Create.DumpType.Hardware")}},
+             {{typeKey, std::string("com.ibm.Dump.Create.DumpType.Hardware")},
+              {eidKey, uint64_t{1}},
+              {"com.ibm.Dump.Create.CreateParameters.FailingUnitId",
+               uint64_t{0x100000000}}},
              {{typeKey, std::string("com.ibm.Dump.Create.DumpType.Hostboot")}},
              {{typeKey, std::string("com.ibm.Dump.Create.DumpType.SBE")},
               {eidKey, uint64_t{1}}},
@@ -1044,6 +1055,180 @@ TEST_F(Entries, ExhaustedOrOversizedAllocatorCannotWrapIdentifiers)
     EXPECT_THROW(storage::readHighWater(root), std::exception);
     auto current = manager();
     EXPECT_THROW(current->createDump(staged()), std::exception);
+}
+
+TEST_F(Entries, CorruptMetadataPreservesDiskAndCannotPoisonHealthyObjects)
+{
+    using Json = nlohmann::json;
+    using Property = std::variant<uint32_t, uint64_t, bool, std::string>;
+    using Interfaces = std::map<std::string, std::map<std::string, Property>>;
+    using Objects = std::map<sdbusplus::object_path, Interfaces>;
+    auto bytes = [](const std::filesystem::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    uint32_t healthy{};
+    Json prototype;
+    {
+        auto current = manager();
+        auto params = staged(false);
+        params[eidKey] = uint64_t{99};
+        healthy = create(*current, params);
+        prototype = storage::readJson(root / std::format("{:08X}", healthy) /
+                                      ".preserve" / OP_SERIAL_FILE);
+    }
+    struct Corruption
+    {
+        bool legacy;
+        bool topLevel;
+        std::string field;
+        Json value;
+        uint32_t prefix;
+    };
+    std::vector<Corruption> corruptions;
+    const std::vector<Json> invalidIds{Json(-1), Json(1.25),
+                                       Json(uint64_t{0x100000000})};
+    for (const bool legacy : {false, true})
+    {
+        for (const auto& invalid : invalidIds)
+        {
+            corruptions.push_back(
+                {legacy, false, "errorLogId", invalid, SBE_DUMP_ID_PREFIX});
+            corruptions.push_back(
+                {legacy, false, "failingUnitId", invalid, SBE_DUMP_ID_PREFIX});
+            corruptions.push_back(
+                {legacy, true, "pelid", invalid, SYSTEM_DUMP_ID_PREFIX});
+        }
+        corruptions.push_back(
+            {legacy, false, "systemImpact", Json(2), SYSTEM_DUMP_ID_PREFIX});
+    }
+    for (const auto& invalid : invalidIds)
+        corruptions.push_back(
+            {false, false, "systemImpact", invalid, SYSTEM_DUMP_ID_PREFIX});
+    corruptions.push_back(
+        {false, false, "sbeTrigger", "invalid-trigger", SBE_DUMP_ID_PREFIX});
+    std::map<std::filesystem::path, std::string> originals;
+    uint32_t counter = 100;
+    for (const auto& corruption : corruptions)
+    {
+        const auto id = corruption.prefix | ++counter;
+        const auto directory = root / std::format("{:08X}", id);
+        Json record;
+        if (corruption.legacy)
+            record = {{"version", 1}, {"dumpId", id}, {"pelid", 7}};
+        else
+        {
+            record = prototype;
+            record["dumpId"] = id;
+            record["status"] =
+                "xyz.openbmc_project.Common.Progress.OperationStatus.InProgress";
+            record["metadata"] = Json::object();
+        }
+        auto& metadata = corruption.legacy ? record : record["metadata"];
+        if (corruption.prefix == SBE_DUMP_ID_PREFIX)
+        {
+            metadata["errorLogId"] = 7;
+            metadata["failingUnitId"] = 8;
+        }
+        if (corruption.topLevel)
+            record[corruption.field] = corruption.value;
+        else
+            metadata[corruption.field] = corruption.value;
+        const auto path = directory / ".preserve" / OP_SERIAL_FILE;
+        storage::writeJson(path, record);
+        originals[path] = bytes(path);
+        if (corruption.legacy)
+        {
+            const auto file = artifact(id, false);
+            originals[file] = bytes(file);
+        }
+    }
+    // Reject a legacy common ID mismatch without the generic deserializer's
+    // destructive cleanup of the entire metadata directory.
+    const auto legacy = SYSTEM_DUMP_ID_PREFIX | ++counter;
+    const auto legacyDirectory = root / std::format("{:08X}", legacy);
+    storage::writeJson(legacyDirectory / ".preserve" / OP_SERIAL_FILE,
+                       {{"version", 1},
+                        {"dumpId", legacy},
+                        {"pelid", 7},
+                        {"systemImpact", 0}});
+    const auto common =
+        legacyDirectory / ".preserve" / phosphor::dump::SERIAL_FILE;
+    storage::writeJson(
+        common, {{"version", 1},
+                 {"dumpId", legacy + 1},
+                 {"originatorId", "retained"},
+                 {"originatorType", phosphor::dump::originatorTypes::Internal},
+                 {"startTime", 42}});
+    const auto legacyFile = artifact(legacy, false);
+    originals[common] = bytes(common);
+    originals[legacyFile] = bytes(legacyFile);
+    originals[legacyDirectory / ".preserve" / OP_SERIAL_FILE] =
+        bytes(legacyDirectory / ".preserve" / OP_SERIAL_FILE);
+
+    auto restored = manager();
+    ASSERT_EQ(restored->count(), 1);
+    EXPECT_EQ(restored->at(healthy).status(), State::NotStarted);
+    for (const auto& [path, original] : originals)
+    {
+        EXPECT_TRUE(std::filesystem::exists(path)) << path;
+        EXPECT_EQ(bytes(path), original) << path;
+    }
+    const std::string service(bus->get_unique_name());
+    Objects objects;
+    runClient([&](sdbusplus::bus_t& client) {
+        auto method = client.new_method_call(
+            service.c_str(), "/xyz/openbmc_project/dump",
+            "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
+        auto reply = client.call(method, 1000000);
+        reply.read(objects);
+    });
+    const auto healthyPath = "/xyz/openbmc_project/dump/system/entry/" +
+                             std::format("{:08X}", healthy);
+    ASSERT_TRUE(objects.contains(sdbusplus::object_path(healthyPath)));
+    EXPECT_EQ(std::get<uint32_t>(objects.at(sdbusplus::object_path(healthyPath))
+                                     .at("org.open_power.Logging.PEL.PELID")
+                                     .at("PELID")),
+              99);
+    unsigned entryCount{};
+    for (const auto& [path, interfaces] : objects)
+    {
+        static_cast<void>(interfaces);
+        if (path.str.starts_with("/xyz/openbmc_project/dump/system/entry/"))
+            ++entryCount;
+    }
+    EXPECT_EQ(entryCount, 1);
+
+    dump_test::Provider provider(dump_test::Reply::allow);
+    auto observer = sdbusplus::bus::new_bus();
+    std::vector<std::string> requests;
+    sdbusplus::bus::match_t requested(
+        observer,
+        "type='signal',interface='org.open_power.Dump.Collection',member='Requested'",
+        [&](sdbusplus::message_t& message) {
+            sdbusplus::object_path entry;
+            message.read(entry);
+            requests.push_back(entry.str);
+        });
+    const auto fresh = create(*restored, {{typeKey, std::string(systemType)},
+                                          {eidKey, uint64_t{77}}});
+    const auto freshPath = "/xyz/openbmc_project/dump/system/entry/" +
+                           std::format("{:08X}", fresh);
+    bus->flush();
+    drain(observer);
+    EXPECT_EQ(requests, std::vector<std::string>{freshPath});
+    std::map<std::string, Property> progress;
+    runClient([&](sdbusplus::bus_t& client) {
+        auto method =
+            client.new_method_call(service.c_str(), freshPath.c_str(),
+                                   "org.freedesktop.DBus.Properties", "GetAll");
+        method.append("xyz.openbmc_project.Common.Progress");
+        auto reply = client.call(method, 1000000);
+        reply.read(progress);
+    });
+    EXPECT_EQ(std::get<std::string>(progress.at("Status")),
+              "xyz.openbmc_project.Common.Progress.OperationStatus.InProgress");
+    EXPECT_GT(std::get<uint64_t>(progress.at("StartTime")), 0);
 }
 
 TEST_F(Entries, CorruptAllocatorRefusesNewIdentity)
