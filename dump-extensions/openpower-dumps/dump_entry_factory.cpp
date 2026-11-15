@@ -1,5 +1,6 @@
 #include "dump_entry_factory.hpp"
 
+#include "op_dump_admission.hpp"
 #include "op_dump_consts.hpp"
 #include "op_dump_util.hpp"
 #include "openpower_dump_entry.hpp"
@@ -88,51 +89,6 @@ std::unique_ptr<phosphor::dump::Entry> DumpEntryFactory::createSystemDumpEntry(
     uint32_t id, const std::filesystem::path& objPath, uint64_t timeStamp,
     const DumpParameters& dumpParams)
 {
-    if (dumpParams.status != phosphor::dump::OperationStatus::NotStarted)
-    {
-        using Unavailable =
-            sdbusplus::xyz::openbmc_project::Common::Error::Unavailable;
-
-        if (openpower::dump::util::isSystemDumpInProgress(bus))
-        {
-            lg2::error("Another dump in progress or available to offload");
-            elog<Unavailable>();
-        }
-
-        using NotAllowed =
-            sdbusplus::xyz::openbmc_project::Common::Error::NotAllowed;
-        using Reason = xyz::openbmc_project::Common::NotAllowed::REASON;
-
-        auto isHostRunning = false;
-        phosphor::dump::HostState hostState;
-        try
-        {
-            isHostRunning = phosphor::dump::isHostRunning();
-            hostState = phosphor::dump::getHostState();
-        }
-        catch (const std::exception& e)
-        {
-            lg2::error(
-                "System state cannot be determined, system dump is not allowed: "
-                "{ERROR}",
-                "ERROR", e);
-            elog<NotAllowed>(Reason("System dump not allowed currently."));
-        }
-        bool isHostQuiesced = hostState == phosphor::dump::HostState::Quiesced;
-        bool isHostTransitioningToOff =
-            hostState == phosphor::dump::HostState::TransitioningToOff;
-        // Allow creating system dump only when the host is up or quiesced
-        // starting to power off
-        if (!isHostRunning && !isHostQuiesced && !isHostTransitioningToOff)
-        {
-            lg2::error("System dump can be initiated only when the host is up "
-                       "or quiesced or starting to poweroff");
-            elog<NotAllowed>(Reason(
-                "System dump can be initiated only when the host is up "
-                "or quiesced or starting to poweroff"));
-        }
-    }
-
     return std::make_unique<system::Entry>(
         bus, objPath.c_str(), id, timeStamp, 0, dumpParams.status,
         dumpParams.originatorId, dumpParams.originatorType, mgr,
@@ -144,17 +100,6 @@ std::unique_ptr<phosphor::dump::Entry>
         uint32_t id, const std::filesystem::path& objPath, uint64_t timeStamp,
         const DumpParameters& dumpParams)
 {
-    using NotAllowed =
-        sdbusplus::xyz::openbmc_project::Common::Error::NotAllowed;
-    using Reason = xyz::openbmc_project::Common::NotAllowed::REASON;
-
-    if (dumpParams.status != phosphor::dump::OperationStatus::NotStarted &&
-        !phosphor::dump::isHostRunning())
-    {
-        elog<NotAllowed>(
-            Reason("Resource dump can be initiated only when the host is up"));
-    }
-
     if (dumpParams.status != phosphor::dump::OperationStatus::NotStarted &&
         createsNonDisruptiveSystemDump(dumpParams.vspString))
     {
@@ -241,13 +186,21 @@ std::unique_ptr<phosphor::dump::Entry> DumpEntryFactory::createEntry(
 {
     DumpParameters dumpParams = util::extractDumpParameters(params);
 
-    using Disabled =
-        sdbusplus::xyz::openbmc_project::Dump::Create::Error::Disabled;
-    if (isDumpPolicyApplicable(dumpParams.type) && !util::isOPDumpsEnabled(bus))
+    // Reject unsupported enum values locally, before a provider is needed.
+    static_cast<void>(getDumpIdPrefix(dumpParams.type));
+
+    // Validate required local metadata before consulting the platform.
+    if (dumpParams.type != OpDumpTypes::System &&
+        dumpParams.type != OpDumpTypes::Resource)
     {
-        lg2::info("OpenPOWER dump is disabled by policy: {TYPE}", "TYPE",
-                  dumpParams.type);
-        elog<Disabled>();
+        if (!dumpParams.eid)
+            util::throwInvalidArgument("ERROR_LOG_ID", "ARGUMENT_MISSING");
+        if (dumpParams.type != OpDumpTypes::Hostboot && !dumpParams.fid)
+            util::throwInvalidArgument("FAILING_UNIT_ID", "ARGUMENT_MISSING");
+    }
+    if (dumpParams.status != phosphor::dump::OperationStatus::NotStarted)
+    {
+        util::validateAdmission(bus, dumpParams.type);
     }
 
     auto entryType = dumpParams.type;

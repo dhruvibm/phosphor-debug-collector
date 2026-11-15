@@ -208,6 +208,73 @@ TEST_F(Entries, PendingReservationPreservesTypeAssociationAndTimestamp)
               id & DUMP_ID_VALUE_MASK);
 }
 
+TEST_F(Entries, NormalSystemRequiresAdmissionBeforeAllocatingAnEntry)
+{
+    auto current = manager();
+    const std::string service(bus->get_unique_name());
+    std::string response;
+    runClient([&](sdbusplus::bus_t& client) {
+        auto method = client.new_method_call(
+            service.c_str(), "/xyz/openbmc_project/dump/system",
+            "xyz.openbmc_project.Dump.Create", "CreateDump");
+        phosphor::dump::DumpCreateParams params{
+            {typeKey, std::string(systemType)}};
+        method.append(params);
+        try
+        {
+            client.call(method, 1000000);
+            response = "unexpected-success";
+        }
+        catch (const sdbusplus::exception::SdBusError& error)
+        {
+            response = error.name();
+        }
+    });
+    EXPECT_EQ(response, "xyz.openbmc_project.Common.Error.Unavailable");
+    EXPECT_EQ(current->count(), 0);
+    EXPECT_EQ(storage::readHighWater(root), 0);
+    const auto id = create(*current, staged(false));
+    EXPECT_EQ(id, SYSTEM_DUMP_ID_PREFIX | uint32_t{1});
+    EXPECT_EQ(current->at(id).status(), State::NotStarted);
+}
+
+TEST_F(Entries, UnsupportedAndIncompleteRequestsFailBeforePlatformAdmission)
+{
+    auto current = manager();
+    const std::string service(bus->get_unique_name());
+    for (const auto& params : std::vector<phosphor::dump::DumpCreateParams>{
+             {{typeKey, std::string("com.ibm.Dump.Create.DumpType.SPPE")},
+              {eidKey, uint64_t{1}},
+              {"com.ibm.Dump.Create.CreateParameters.FailingUnitId",
+               uint64_t{2}}},
+             {{typeKey, std::string("com.ibm.Dump.Create.DumpType.Hardware")}},
+             {{typeKey, std::string("com.ibm.Dump.Create.DumpType.Hostboot")}},
+             {{typeKey, std::string("com.ibm.Dump.Create.DumpType.SBE")},
+              {eidKey, uint64_t{1}}},
+         })
+    {
+        std::string response;
+        runClient([&](sdbusplus::bus_t& client) {
+            auto method = client.new_method_call(
+                service.c_str(), "/xyz/openbmc_project/dump/system",
+                "xyz.openbmc_project.Dump.Create", "CreateDump");
+            method.append(params);
+            try
+            {
+                client.call(method, 1000000);
+                response = "unexpected-success";
+            }
+            catch (const sdbusplus::exception::SdBusError& error)
+            {
+                response = error.name();
+            }
+        });
+        EXPECT_EQ(response, "xyz.openbmc_project.Common.Error.InvalidArgument");
+    }
+    EXPECT_EQ(current->count(), 0);
+    EXPECT_EQ(storage::readHighWater(root), 0);
+}
+
 TEST_F(Entries, EntryOnlySystemMakesNoPlatformCalls)
 {
     auto current = manager();
