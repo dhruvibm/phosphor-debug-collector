@@ -65,7 +65,7 @@ class Entry : virtual public phosphor::dump::Entry, virtual public EntryIfaces
         EntryIfaces(bus, objPath.c_str(), EntryIfaces::action::defer_emit)
     {
         // Emit deferred signal.
-        this->phosphor::dump::bmc::EntryIfaces::emit_object_added();
+        publish();
     }
 
     /** @brief Delete this d-bus object.
@@ -85,18 +85,7 @@ class Entry : virtual public phosphor::dump::Entry, virtual public EntryIfaces
      *  @param[in] file - Name of dump file.
      */
     void update(uint64_t timeStamp, uint64_t fileSize,
-                const std::filesystem::path& filePath)
-    {
-        elapsed(timeStamp);
-        size(fileSize);
-        // TODO: Handled dump failed case with #ibm-openbmc/2808
-        status(OperationStatus::Completed);
-        file = filePath;
-        // TODO: serialization of this property will be handled with
-        // #ibm-openbmc/2597
-        completedTime(timeStamp);
-        serialize();
-    }
+                const std::filesystem::path& filePath);
 
     /**
      * @brief Update dump entry attributes from the file name.
@@ -124,6 +113,13 @@ class Entry : virtual public phosphor::dump::Entry, virtual public EntryIfaces
                 new Entry(bus, objPath, id, filePath, parent));
             entry->updateFromFile(filePath);
             entry->deserialize(filePath.parent_path());
+            // Recovery also confirms durability before any ready observer.
+            // A visible prospective record left by a sync failure is not an
+            // unconditional completion acknowledgement after restart.
+            if (!entry->restoredMetadataSafe ||
+                entry->persistState(OperationStatus::Completed) !=
+                    PersistenceResult::durable)
+                entry->status(OperationStatus::Failed, true);
             entry->emitSignal();
             return entry;
         }
@@ -158,7 +154,7 @@ class Entry : virtual public phosphor::dump::Entry, virtual public EntryIfaces
      */
     void emitSignal()
     {
-        this->phosphor::dump::bmc::EntryIfaces::emit_object_added();
+        publish();
     }
 };
 

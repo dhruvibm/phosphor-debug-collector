@@ -3,6 +3,7 @@
 #include "dump_manager.hpp"
 #include "dump_offload.hpp"
 #include "dump_utils.hpp"
+#include "xyz/openbmc_project/Common/error.hpp"
 
 #include <phosphor-logging/lg2.hpp>
 
@@ -22,8 +23,10 @@ void Entry::delete_()
     }
     catch (const std::filesystem::filesystem_error& e)
     {
-        // Log Error message and continue
         lg2::error("Failed to delete dump file, errormsg: {ERROR}", "ERROR", e);
+        // Return a declared D-Bus error instead of allowing a filesystem
+        // exception to escape the generated method dispatcher.
+        throw sdbusplus::xyz::openbmc_project::Common::Error::InternalFailure();
     }
 
     // Remove Dump entry D-bus object
@@ -34,6 +37,24 @@ void Entry::initiateOffload(std::string uri)
 {
     phosphor::dump::offload::requestOffload(file, id, uri);
     offloaded(true);
+}
+
+void Entry::update(uint64_t timeStamp, uint64_t fileSize,
+                   const std::filesystem::path& filePath)
+{
+    file = filePath;
+    elapsed(timeStamp);
+    size(fileSize);
+    completedTime(timeStamp);
+    if (persistState(OperationStatus::Completed) != PersistenceResult::durable)
+    {
+        // Keep the collected file, but do not announce a completion whose
+        // metadata could not be committed.
+        status(OperationStatus::Failed);
+        return;
+    }
+    // Observers can open the final file and read its committed metadata.
+    status(OperationStatus::Completed);
 }
 
 void Entry::updateFromFile(const std::filesystem::path& dumpPath)
@@ -58,11 +79,11 @@ void Entry::updateFromFile(const std::filesystem::path& dumpPath)
     }
 
     // Update the entry with extracted details
-    startTime(extractedTimestamp);
-    elapsed(extractedTimestamp);
-    completedTime(extractedTimestamp);
-    size(extractedSize);
-    status(OperationStatus::Completed);
+    startTime(extractedTimestamp, !published);
+    elapsed(extractedTimestamp, !published);
+    completedTime(extractedTimestamp, !published);
+    size(extractedSize, !published);
+    status(OperationStatus::Completed, !published);
 }
 
 } // namespace bmc

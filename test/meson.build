@@ -51,3 +51,33 @@ endforeach
 
 test('dreport', python, args: files('dreport_test.py'))
 test('map_gen', python, args: files('map_gen_test.py'))
+
+bmc_recovery_test = executable(
+    'bmc_entry_test',
+    'bmc_entry_test.cpp',
+    'fsync_fault.cpp',
+    '../dump_entry.cpp',
+    '../bmc_dump_entry.cpp',
+    '../dump_manager.cpp',
+    '../dump_metadata.cpp',
+    '../dump_offload.cpp',
+    '../dump_utils.cpp',
+    dump_types_hpp,
+    dump_types_cpp,
+    link_args: ['-Wl,--wrap=fsync'],
+    include_directories: ['.', '../'],
+    dependencies: [
+        gtest_dep,
+        sdbusplus_dep,
+        sdeventplus_dep,
+        phosphor_dbus_interfaces_dep,
+        phosphor_logging_dep,
+        nlohmann_json_dep,
+        libsystemd,
+    ],
+)
+test(
+    'bmc_entry_test',
+    find_program('run-private-bus.sh'),
+    args: [bmc_recovery_test],
+)
