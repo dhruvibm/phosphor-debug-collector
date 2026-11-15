@@ -278,6 +278,39 @@ try:
         fast = create()
         await_status(fast, "Completed")
         time.sleep(0.03)
+    mode("publish")
+    raw_request = {
+        "DumpType": "xyz.openbmc_project.Dump.Create.DumpType.UserRequested",
+        "ErrorType": "raw=error\nwith a newline",
+        "EventId": "42",
+        "FilePath": "/tmp/path with spaces\n$(false)",
+        "OriginatorId": "actor=one\n$literal",
+        "OriginatorType": "xyz.openbmc_project.Common.OriginatedBy.OriginatorTypes.Client",
+    }
+    request_arguments = []
+    for name, value in raw_request.items():
+        request_arguments.extend(
+            [
+                "xyz.openbmc_project.Dump.Create.CreateParameters." + name,
+                "s",
+                value,
+            ]
+        )
+    requested = ctl(
+        "call",
+        service,
+        base,
+        "xyz.openbmc_project.Dump.Create",
+        "CreateDump",
+        "a{sv}",
+        str(len(raw_request)),
+        *request_arguments,
+    ).stdout.split('"')[1]
+    await_status(requested, "Completed")
+    arguments = json.loads((ROOT / "workerargs.json").read_text())
+    snapshot = json.loads(arguments[arguments.index("--extra") + 1])
+    assert snapshot["requested"] == raw_request
+    time.sleep(0.1)
     assert not actions(), actions()
     preserve = file_for(completed).parent / ".preserve"
     preserve.chmod(0o555)

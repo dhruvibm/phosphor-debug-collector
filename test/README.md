@@ -9,11 +9,11 @@ permissions can induce actual filesystem failures.
 
 Run it only in a disposable Docker container that has the real build dependencies,
 `busctl`, `dbus-daemon`, `dbus-monitor` and Python installed. Build the generic
-manager with the default BMC storage and dreport program paths. The generated
-PDI `Dump.Entry.Offloaded` setter must declare `Common.Error.Unavailable` in its
-property errors; this is a companion interface review. Older generated setters
-acknowledge a thrown persistence error as success, and the fixture deliberately
-rejects that behavior. The test installs
+manager with the default BMC storage and dreport program paths. The fixture validates a named
+Unavailable reply on failed property persistence against the installed callback.
+The companion PDI property error declarations describe this public error contract;
+the implementation also supports older generated setters using the SDK's internal
+D-Bus error wrapper. The test installs
 a fake `/usr/bin/dreport` and removes the container's default BMC dump storage;
 it refuses to replace an existing collection program or run outside Docker.
 For example, with a source mount at `/source` and a writable build area `/out`:
