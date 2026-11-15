@@ -150,3 +150,10 @@ option(
     value: 'xz',
     description: 'Compression algorithm for dump archives',
 )
+
+option(
+    'dump-type-yaml-files',
+    type: 'array',
+    value: [],
+    description: 'Additional declarative dump type YAML files',
+)

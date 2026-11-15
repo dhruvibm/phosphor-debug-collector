@@ -183,81 +183,11 @@ configure_file(
     install_dir: get_option('datadir') / 'dreport.d',
 )
 
-dump_types_yaml_files = []
-
-# Dump types YAML file
-dump_types_yaml_files += {
-    'input': 'example_dump_types.yaml',
-    'output': 'dump_types.yaml',
-}
-
-# Copy and combine YAML files
-concatenate_command = 'cat '
-combined_yaml_file = 'combined_dump_types.yaml'
-
-foreach yaml_file : dump_types_yaml_files
-    configure_file(
-        input: yaml_file.get('input'),
-        output: yaml_file.get('output'),
-        copy: true,
-    )
-    concatenate_command += meson.project_build_root() + '/' + yaml_file.get(
-        'output',
-    ) + ' '
+# Extensions may append files() objects before the mapping targets are created.
+dump_types_yaml_files = files('example_dump_types.yaml')
+foreach extra_yaml : get_option('dump-type-yaml-files')
+    dump_types_yaml_files += files(extra_yaml)
 endforeach
-
-concatenate_command += '> ' + meson.project_build_root() + '/' + combined_yaml_file
-run_command('sh', '-c', concatenate_command, check: true)
-
-python = find_program('python3')
-map_gen_file_loc = meson.project_source_root()
-map_gen_file_loc += '/map_gen.py'
-
-dump_types_hpp = custom_target(
-    'dump_types.hpp',
-    command: [
-        python,
-        map_gen_file_loc,
-        '-i',
-        meson.project_build_root() + '/' + combined_yaml_file,
-        '-j',
-        get_option('ERROR_MAP_YAML'),
-        '-t',
-        'dump_types.hpp.mako',
-        '-o',
-        'dump_types.hpp',
-    ],
-    depend_files: [
-        'dump_types.hpp.mako',
-        'map_gen.py',
-        meson.project_build_root() + '/' + combined_yaml_file,
-        get_option('ERROR_MAP_YAML'),
-    ],
-    output: 'dump_types.hpp',
-)
-
-dump_types_cpp = custom_target(
-    'dump_types.cpp',
-    command: [
-        python,
-        map_gen_file_loc,
-        '-i',
-        meson.project_build_root() + '/' + combined_yaml_file,
-        '-j',
-        get_option('ERROR_MAP_YAML'),
-        '-t',
-        'dump_types.cpp.mako',
-        '-o',
-        'dump_types.cpp',
-    ],
-    depend_files: [
-        'dump_types.cpp.mako',
-        'map_gen.py',
-        meson.project_build_root() + '/' + combined_yaml_file,
-        get_option('ERROR_MAP_YAML'),
-    ],
-    output: 'dump_types.cpp',
-)
 
 phosphor_dump_manager_sources = [
     'dump_entry.cpp',
@@ -267,8 +197,6 @@ phosphor_dump_manager_sources = [
     'dump_manager_main.cpp',
     'dump_serialize.cpp',
     'elog_watch.cpp',
-    dump_types_hpp,
-    dump_types_cpp,
     'watch.cpp',
     'bmc_dump_entry.cpp',
     'dump_utils.cpp',
@@ -297,6 +225,38 @@ subdir('host-transport-extensions')
 
 #pick any architecture specific dumps
 subdir('dump-extensions')
+
+python = find_program('python3')
+map_gen_file_loc = files('map_gen.py')
+dump_type_inputs = []
+foreach yaml_file : dump_types_yaml_files
+    dump_type_inputs += ['-i', yaml_file]
+endforeach
+
+foreach output : ['dump_types.hpp', 'dump_types.cpp']
+    generated_map = custom_target(
+        output,
+        command: [
+            python,
+            map_gen_file_loc,
+            dump_type_inputs,
+            '-j', files(get_option('ERROR_MAP_YAML')),
+            '-t', files(output + '.mako'),
+            '-o', '@OUTPUT@',
+        ],
+        depend_files: dump_types_yaml_files + files(
+            output + '.mako', 'map_gen.py', get_option('ERROR_MAP_YAML'),
+        ),
+        output: output,
+    )
+    if output == 'dump_types.hpp'
+        dump_types_hpp = generated_map
+    else
+        dump_types_cpp = generated_map
+    endif
+endforeach
+phosphor_dump_manager_sources += [dump_types_hpp, dump_types_cpp]
+
 
 subdir('service_files')
 
