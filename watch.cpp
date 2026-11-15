@@ -5,7 +5,9 @@
 #include <phosphor-logging/elog-errors.hpp>
 #include <phosphor-logging/lg2.hpp>
 
+#include <cstring>
 #include <span>
+#include <stdexcept>
 
 namespace phosphor
 {
@@ -17,6 +19,37 @@ namespace inotify
 using namespace std::string_literals;
 using namespace phosphor::logging;
 using namespace sdbusplus::xyz::openbmc_project::Common::Error;
+
+UserMap decodeEvents(const std::filesystem::path& directory,
+                     std::span<const char> bytes, uint32_t requestedMask)
+{
+    UserMap result;
+    size_t offset{};
+    while (offset < bytes.size())
+    {
+        if (bytes.size() - offset < sizeof(inotify_event))
+            throw std::runtime_error("truncated inotify header");
+        inotify_event event{};
+        std::memcpy(&event, bytes.data() + offset, sizeof(event));
+        if (event.len > bytes.size() - offset - sizeof(event))
+            throw std::runtime_error("truncated inotify name");
+        const auto selected = (event.mask & requestedMask) |
+                              (event.mask & IN_Q_OVERFLOW);
+        auto path = directory;
+        if (event.len != 0)
+        {
+            const auto* name = bytes.data() + offset + sizeof(event);
+            const auto length = ::strnlen(name, event.len);
+            if (length == event.len)
+                throw std::runtime_error("unterminated inotify name");
+            path /= std::string(name, length);
+        }
+        if (selected != 0)
+            result[path] |= selected;
+        offset += sizeof(event) + event.len;
+    }
+    return result;
+}
 
 Watch::~Watch()
 {
@@ -103,21 +136,19 @@ int Watch::callback(sd_event_source*, int fd, uint32_t revents, void* userdata)
         return 0;
     }
 
-    auto offset = 0;
-
     UserMap userMap;
-
-    while (offset < bytes)
+    try
     {
-        auto event = reinterpret_cast<inotify_event*>(&buffer[offset]);
-        auto mask = event->mask & userData->mask;
-
-        if (mask != 0U)
-        {
-            userMap.emplace((userData->path / event->name), mask);
-        }
-
-        offset += offsetof(inotify_event, name) + event->len;
+        userMap =
+            decodeEvents(userData->path,
+                         std::span<const char>(bufferSpan.data(),
+                                               static_cast<size_t>(bytes)),
+                         userData->mask);
+    }
+    catch (const std::exception& error)
+    {
+        lg2::error("Invalid inotify event buffer: {ERROR}", "ERROR", error);
+        return 0;
     }
 
     // Call user call back function in case valid data in the map

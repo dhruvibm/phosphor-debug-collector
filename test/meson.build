@@ -22,6 +22,7 @@ endif
 tests = {
     'dump_metadata_test': ['../dump_metadata.cpp', 'fsync_fault.cpp'],
     'dump_create_params_test': [],
+    'watch_events_test': ['../watch.cpp'],
     'core_dump_retry_test': ['../core_dump_retry.cpp'],
     'debug_inif_test': ['../dump_serialize.cpp'],
     'op_dump_policy_test': [],
@@ -52,6 +53,37 @@ endforeach
 
 test('dreport', python, args: files('dreport_test.py'))
 test('map_gen', python, args: files('map_gen_test.py'))
+
+# Exercise the production BMC event consumer, not only the inotify decoder.
+bmc_watch_test = executable(
+    'bmc_watch_test',
+    'bmc_watch_test.cpp',
+    '../dump_manager_bmc.cpp',
+    '../bmc_dump_entry.cpp',
+    '../dump_entry.cpp',
+    '../dump_metadata.cpp',
+    '../dump_manager.cpp',
+    '../dump_offload.cpp',
+    '../dump_utils.cpp',
+    '../watch.cpp',
+    dump_types_hpp,
+    dump_types_cpp,
+    include_directories: ['.', '../'],
+    dependencies: [
+        gtest_dep,
+        sdbusplus_dep,
+        sdeventplus_dep,
+        phosphor_dbus_interfaces_dep,
+        phosphor_logging_dep,
+        nlohmann_json_dep,
+        libsystemd,
+    ],
+)
+test(
+    'bmc_watch_test',
+    find_program('run-private-bus.sh'),
+    args: [bmc_watch_test],
+)
 
 bmc_recovery_test = executable(
     'bmc_entry_test',

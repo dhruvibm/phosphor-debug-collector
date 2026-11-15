@@ -43,8 +43,13 @@ void Manager::watchCallback(const UserMap& fileInfo)
 {
     for (const auto& [path, event] : fileInfo)
     {
-        static_cast<void>(event);
-        if (isCoreDumpFile(path))
+        if ((event & IN_Q_OVERFLOW) != 0U)
+        {
+            lg2::warning(
+                "Core dump watch overflow at {PATH}; discovery may be incomplete",
+                "PATH", path);
+        }
+        if ((event & coreFileEvent) != 0U && isCoreDumpFile(path))
         {
             retryQueue.enqueue(path);
         }

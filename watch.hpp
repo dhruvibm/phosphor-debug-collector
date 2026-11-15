@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <span>
 
 namespace phosphor
 {
@@ -18,6 +19,10 @@ namespace inotify
 
 // User specific call back function input map(path:event) type.
 using UserMap = std::map<std::filesystem::path, uint32_t>;
+
+/** @brief Decode bounded inotify events, including nameless overflow. */
+UserMap decodeEvents(const std::filesystem::path& directory,
+                     std::span<const char> bytes, uint32_t requestedMask);
 
 // User specific callback function wrapper type.
 using UserType = std::function<void(const UserMap&)>;

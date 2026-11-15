@@ -287,9 +287,15 @@ void Manager::watchCallback(const UserMap& fileInfo)
 {
     for (const auto& i : fileInfo)
     {
+        if ((i.second & IN_Q_OVERFLOW) != 0U)
+        {
+            lg2::warning(
+                "BMC dump watch overflow at {PATH}; worker exit will reconcile active requests",
+                "PATH", i.first);
+        }
         // For any new dump file create dump entry object
         // and associated inotify watch.
-        if (IN_CLOSE_WRITE == i.second)
+        if ((i.second & IN_CLOSE_WRITE) != 0U)
         {
             if (!std::filesystem::is_directory(i.first))
             {
@@ -308,7 +314,7 @@ void Manager::watchCallback(const UserMap& fileInfo)
             }
         }
         // Start inotify watch on newly created directory.
-        else if ((IN_CREATE == i.second) &&
+        else if (((i.second & IN_CREATE) != 0U) &&
                  std::filesystem::is_directory(i.first))
         {
             // A queued directory event can follow terminal child
