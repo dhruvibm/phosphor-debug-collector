@@ -50,3 +50,4 @@ foreach t, sources : tests
 endforeach
 
 test('dreport', python, args: files('dreport_test.py'))
+test('map_gen', python, args: files('map_gen_test.py'))

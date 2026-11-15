@@ -24,6 +24,23 @@ invalid profiles produce a summary-only archive; an installed empty profile is
 valid. Core and error-log profiles still prepare the PID and event-log identifier
 in the parent engine so every plugin receives the same exported values.
 
+Public D-Bus dump types are mapped to profiles and categories by the generated
+PDC type map. A build may add YAML files using `-Ddump-type-yaml-files=...`, or an
+extension can append `files(...)` objects to `dump_types_yaml_files` in its Meson
+file. Inputs are merged after extension selection. Each entry has the form:
+
+```yaml
+- xyz.openbmc_project.Dump.Create.DumpType.Example:
+      - example
+      - BMC_DUMP
+```
+
+Additional public names require the corresponding D-Bus interface schema review.
+The hook supplies mappings, not new D-Bus enum definitions. Default mappings cannot
+be overridden, and duplicate public names, invalid profile identifiers, malformed
+categories and ambiguous error mappings fail generation. Install the matching
+`pl_example.d` profile separately.
+
 ## Plugins
 
 The plugins are the shell scripts in the [plugins.d](plugins.d) subdirectory.
