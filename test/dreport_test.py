@@ -78,8 +78,145 @@ class DreportTest(unittest.TestCase):
                 if member.isfile()
             }
 
+    def real_core(self, data=b"original data"):
+        # Exercise the installed plugin rather than a behavioral test double.
+        profile = self.share / "pl_core.d"
+        profile.mkdir()
+        plugin = self.share / "plugins.d/corefile"
+        plugin.chmod(
+            0o755
+        )  # Image installation makes plugin scripts executable.
+        (profile / "E1corefile").symlink_to(plugin)
+        core = self.root / "core quotes' $(false) with spaces\tand\ntrailing\n"
+        core.write_bytes(data)
+        return core
+
+    def run_core(self, core, *args, check=True):
+        return self.run_dreport(
+            "--type", "core", "--path", str(core), *args, check=check
+        )
+
+    def assert_cleanup_channel_discarded(self):
+        self.assertFalse(list(self.tmp.rglob(".dreport-cleanup.*")))
+
     def assert_no_job_scratch(self):
         self.assertFalse(list(self.tmp.glob(".dreport-job.*")))
+
+    def test_real_core_retains_source_on_tar_failure(self):
+        core = self.real_core()
+        self.script(self.bin / "tar", "exit 42\n")
+        self.assertNotEqual(self.run_core(core, check=False).returncode, 0)
+        self.assertEqual(core.read_bytes(), b"original data")
+        self.assert_no_job_scratch()
+        self.assert_cleanup_channel_discarded()
+
+    def test_real_core_retains_source_on_platform_package_failure(self):
+        core = self.real_core()
+        (self.share / "include.d/package").write_text(
+            'package() { return "$RESOURCE_UNAVAILABLE"; }\n'
+        )
+        self.assertEqual(self.run_core(core, check=False).returncode, 2)
+        self.assertEqual(core.read_bytes(), b"original data")
+        self.assert_cleanup_channel_discarded()
+
+    def test_real_core_removes_unchanged_source_only_after_packaging(self):
+        core = self.real_core()
+        self.script(
+            self.bin / "tar",
+            'test -f "$optional_path" || exit 91\n' 'exec /usr/bin/tar "$@"\n',
+        )
+        self.run_core(core)
+        self.assertFalse(core.exists())
+        members = self.archive_members()
+        self.assertEqual(members["collection/" + core.name], b"original data")
+        self.assertFalse(any(".dreport-cleanup." in name for name in members))
+        self.assert_cleanup_channel_discarded()
+
+    def test_real_core_retains_same_size_mutation_with_restored_mtime(self):
+        core = self.real_core()
+        stamp = self.root / "timestamp"
+        stamp.touch()
+        original = core.stat()
+        os.utime(stamp, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.env["CORE_TIMESTAMP_REFERENCE"] = str(stamp)
+        self.script(
+            self.bin / "tar",
+            'printf "modified data" > "$optional_path"\n'
+            'touch -r "$CORE_TIMESTAMP_REFERENCE" -- "$optional_path"\n'
+            'exec /usr/bin/tar "$@"\n',
+        )
+        self.run_core(core)
+        self.assertEqual(core.read_bytes(), b"modified data")
+        self.assertEqual(core.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(
+            self.archive_members()["collection/" + core.name], b"original data"
+        )
+        self.assert_cleanup_channel_discarded()
+
+    def test_real_core_retains_replaced_source(self):
+        core = self.real_core()
+        self.script(
+            self.bin / "tar",
+            'printf replacement > "$optional_path.new"\n'
+            'mv -- "$optional_path.new" "$optional_path"\n'
+            'exec /usr/bin/tar "$@"\n',
+        )
+        self.run_core(core)
+        self.assertEqual(core.read_bytes(), b"replacement")
+        self.assertEqual(
+            self.archive_members()["collection/" + core.name], b"original data"
+        )
+
+    def test_real_core_retains_source_when_size_rejects_copy(self):
+        data = os.urandom(8192)
+        core = self.real_core(data)
+        self.run_core(core, "--size", "1")
+        self.assertEqual(core.read_bytes(), data)
+        self.assertNotIn("collection/" + core.name, self.archive_members())
+        self.assert_cleanup_channel_discarded()
+
+    def test_real_core_retains_source_when_later_plugin_removes_copy(self):
+        core = self.real_core()
+        self.script(
+            self.share / "pl_core.d/E9remove",
+            'rm -- "$name_dir/${optional_path##*/}"\n',
+        )
+        self.run_core(core)
+        self.assertEqual(core.read_bytes(), b"original data")
+        self.assertNotIn("collection/" + core.name, self.archive_members())
+
+    def test_real_core_retains_source_when_later_plugin_changes_copy(self):
+        core = self.real_core()
+        self.script(
+            self.share / "pl_core.d/E9overwrite",
+            'printf "replaced data" > "$name_dir/${optional_path##*/}"\n',
+        )
+        self.run_core(core)
+        self.assertEqual(core.read_bytes(), b"original data")
+        self.assertEqual(
+            self.archive_members()["collection/" + core.name], b"replaced data"
+        )
+
+    def test_real_core_source_in_shared_tmp_is_not_removed(self):
+        core = self.real_core()
+        collection = self.tmp / "collection"
+        collection.mkdir()
+        inside = collection / core.name
+        core.rename(inside)
+        self.script(self.bin / "tar", "exit 42\n")
+        self.assertNotEqual(self.run_core(inside, check=False).returncode, 0)
+        self.assertEqual(inside.read_bytes(), b"original data")
+        self.assert_cleanup_channel_discarded()
+
+    def test_real_core_retains_source_if_cleanup_queue_cannot_be_created(self):
+        core = self.real_core()
+        self.script(
+            self.bin / "mktemp",
+            'case "$1" in */.dreport-cleanup.*) exit 73;; esac\n'
+            'exec /usr/bin/mktemp "$@"\n',
+        )
+        self.assertNotEqual(self.run_core(core, check=False).returncode, 0)
+        self.assertEqual(core.read_bytes(), b"original data")
 
     def test_default_archive_cleans_up_after_publication(self):
         self.run_dreport()
@@ -148,6 +285,58 @@ class DreportTest(unittest.TestCase):
         )
         self.assertEqual(self.run_dreport(check=False).returncode, 2)
         self.assert_no_job_scratch()
+
+    def test_repeated_failed_cores_do_not_accumulate_copies(self):
+        core = self.real_core(b"core bytes" * 1024)
+        self.script(self.bin / "tar", "exit 42\n")
+        for attempt in range(5):
+            self.assertNotEqual(
+                self.run_core(
+                    core, "--name", f"attempt{attempt}", check=False
+                ).returncode,
+                0,
+            )
+            self.assertEqual(core.read_bytes(), b"core bytes" * 1024)
+            self.assert_no_job_scratch()
+        self.assertFalse(list(core.parent.glob(".dreport-core-recovered.*")))
+
+    def test_failed_core_recovers_sole_copy_after_source_disappears(self):
+        core = self.real_core()
+        self.script(self.bin / "tar", 'rm -- "$optional_path"; exit 42\n')
+        self.assertNotEqual(self.run_core(core, check=False).returncode, 0)
+        self.assertFalse(core.exists())
+        recovered = list(core.parent.glob(".dreport-core-recovered.*"))
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0].read_bytes(), b"original data")
+        self.assert_no_job_scratch()
+
+    def test_failed_core_recovery_does_not_overwrite_changed_source(self):
+        core = self.real_core()
+        self.script(
+            self.bin / "tar", 'printf changed > "$optional_path"; exit 42\n'
+        )
+        self.assertNotEqual(self.run_core(core, check=False).returncode, 0)
+        self.assertEqual(core.read_bytes(), b"changed")
+        recovered = list(core.parent.glob(".dreport-core-recovered.*"))
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0].read_bytes(), b"original data")
+        self.assert_no_job_scratch()
+
+    def test_unwritable_recovery_retains_only_exceptional_core(self):
+        core = self.real_core()
+        self.script(self.bin / "tar", 'rm -- "$optional_path"; exit 42\n')
+        self.script(
+            self.bin / "mktemp",
+            'case "$*" in *.dreport-core-recovered.*) exit 73;; esac\n'
+            'exec /usr/bin/mktemp "$@"\n',
+        )
+        result = self.run_core(core, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("retaining", result.stderr)
+        retained = [p for p in self.tmp.rglob("*") if p.is_file()]
+        self.assertEqual(len(retained), 1)
+        self.assertEqual(retained[0].read_bytes(), b"original data")
+        self.assert_cleanup_channel_discarded()
 
     def test_failure_does_not_clean_another_active_job_with_same_name(self):
         marker = self.root / "active-path"

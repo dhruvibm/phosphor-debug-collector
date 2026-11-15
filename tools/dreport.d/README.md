@@ -124,6 +124,27 @@ install the directory watch before publication. A terminal worker without a
 matching final archive leaves a Failed entry. Temporary and metadata files do
 not count as a completed archive, and an already terminal entry is preserved.
 
+
+## Core source cleanup
+
+The corefile plugin copies a core into the collection before registering deferred
+source cleanup. It verifies a byte-identical copy and an unchanged regular-file
+identity across the copy. The private NUL-delimited queue is outside the collection
+directory and is never archived. Before packaging, the engine also checks that
+later plugins have not removed or modified the verified copy.
+
+Only a successful `package()` return permits cleanup. The engine then removes an
+original only if its device, inode, size, mode and subsecond modification/change
+times still match. A failed package, rejected copy, changed or replaced source,
+symlink or unverifiable copy retains the original. Temporary cleanup control data
+is discarded on exit. Packaging extensions must finish publication before returning
+success and package the verified collection contents.
+
+Identity verification uses GNU-compatible `stat -c` with subsecond `%y`/`%z`
+fields and `cmp -s`. If those tools or a regular-file identity cannot be obtained,
+cleanup is skipped and the original is retained. Deployments with different
+utilities must provide equivalent behavior before relying on source cleanup.
+
 ## Failed-job scratch cleanup
 
 Collection names remain archive basenames, while each invocation uses a separate
