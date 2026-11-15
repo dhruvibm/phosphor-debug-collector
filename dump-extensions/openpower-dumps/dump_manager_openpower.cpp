@@ -320,7 +320,19 @@ void Manager::restore()
             const auto [position, inserted] =
                 entries.emplace(*id, std::move(entry));
             if (inserted)
-                position->second->publish();
+            {
+                try
+                {
+                    position->second->publish();
+                }
+                catch (...)
+                {
+                    // Never leave a partially published object poisoning
+                    // GetManagedObjects for the healthy restored entries.
+                    entries.erase(position);
+                    throw;
+                }
+            }
         }
         catch (const std::exception& error)
         {
