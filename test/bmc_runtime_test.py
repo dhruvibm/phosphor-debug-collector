@@ -51,6 +51,8 @@ if mode == 'stop':
 if mode == 'signal':
     time.sleep(.1)
     os.kill(os.getpid(), signal.SIGKILL)
+if mode == 'empty':
+    sys.exit(0)
 if mode == 'exit':
     time.sleep(.1)
     sys.exit(23)
@@ -220,6 +222,9 @@ try:
     mode("signal")
     killed = create()
     await_status(killed, "Failed")
+    mode("empty")
+    empty = create()
+    await_status(empty, "Failed")
     mode("stop")
     stopped = create()
     wait(lambda: (ROOT / "workerpid").exists(), "worker did not start")
@@ -274,6 +279,14 @@ try:
     assert file_for(persist_failed).read_bytes() == b"complete payload"
     time.sleep(0.2)
     mode("fast")
+    # Delay only the manager: the worker publishes and exits before the
+    # queued directory-create notification can install the file watch.
+    fast = create()
+    os.kill(daemon.pid, signal.SIGSTOP)
+    time.sleep(0.5)
+    os.kill(daemon.pid, signal.SIGCONT)
+    await_status(fast, "Completed")
+    assert file_for(fast).read_bytes() == b"complete payload"
     for _ in range(20):
         fast = create()
         await_status(fast, "Completed")
@@ -442,7 +455,9 @@ try:
     print(
         "metadata-before-Completed, GetFileHandle, request JSON, persistence failure,"
     )
-    print("and 20 fast directory/publication races.")
+    print(
+        "a frozen event-loop publication, and 20 fast publication iterations."
+    )
 finally:
     daemon.terminate()
     daemon.wait(timeout=5)

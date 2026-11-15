@@ -117,6 +117,13 @@ profile or the profile selected by an error mapping. Manual invocations omit the
 snapshot unless `--extra` is supplied. Command-line callers supplying `--extra`
 are responsible for its JSON format; the engine treats it as opaque data.
 
+
+The BMC worker must finish publication before returning success. At child exit,
+the manager reconciles a matching final archive even if the event loop could not
+install the directory watch before publication. A terminal worker without a
+matching final archive leaves a Failed entry. Temporary and metadata files do
+not count as a completed archive, and an already terminal entry is preserved.
+
 ## Failed-job scratch cleanup
 
 Collection names remain archive basenames, while each invocation uses a separate
