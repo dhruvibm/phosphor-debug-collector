@@ -25,7 +25,6 @@ tests = {
     'watch_events_test': ['../watch.cpp'],
     'core_dump_retry_test': ['../core_dump_retry.cpp'],
     'debug_inif_test': ['../dump_serialize.cpp'],
-    'op_dump_policy_test': [],
 }
 
 foreach t, sources : tests
@@ -68,6 +67,7 @@ if get_option('openpower-dumps-extension').allowed()
         '../dump_utils.cpp',
         '../watch.cpp',
         '../dump-extensions/openpower-dumps/op_dump_util.cpp',
+        '../dump-extensions/openpower-dumps/op_dump_admission.cpp',
         '../dump-extensions/openpower-dumps/dump_entry_factory.cpp',
         '../dump-extensions/openpower-dumps/dump_manager_openpower.cpp',
         '../dump-extensions/openpower-dumps/openpower_dump_entry.cpp',
@@ -89,6 +89,28 @@ if get_option('openpower-dumps-extension').allowed()
         ],
     )
     test('op_entry_test', find_program('run-private-bus.sh'), args: [entry_test])
+endif
+
+if get_option('openpower-dumps-extension').allowed()
+    admission_test = executable(
+        'op_dump_admission_test',
+        'op_dump_admission_test.cpp',
+        '../dump-extensions/openpower-dumps/op_dump_admission.cpp',
+        include_directories: ['.', '../'],
+        dependencies: [
+            gtest_dep,
+            sdbusplus_dep,
+            phosphor_dbus_interfaces_dep,
+            phosphor_logging_dep,
+            libsystemd,
+        ],
+    )
+    test(
+        'op_dump_admission_test',
+        find_program('run-private-bus.sh'),
+        args: [admission_test],
+        timeout: 15,
+    )
 endif
 
 # Exercise the production BMC event consumer, not only the inotify decoder.
