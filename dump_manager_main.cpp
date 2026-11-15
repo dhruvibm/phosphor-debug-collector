@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include "dump-extensions.hpp"
+#include "dump_actions.hpp"
 #include "dump_manager.hpp"
 #include "dump_manager_bmc.hpp"
 #include "dump_manager_faultlog.hpp"
@@ -73,6 +74,7 @@ int main()
             elog<InternalFailure>();
         }
 
+        phosphor::dump::ActionReporter actions(bus, DUMP_OBJPATH);
         phosphor::dump::DumpManagerList dumpMgrList{};
         std::unique_ptr<phosphor::dump::bmc::Manager> bmcDumpMgr =
             std::make_unique<phosphor::dump::bmc::Manager>(

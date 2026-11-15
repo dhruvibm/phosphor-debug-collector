@@ -1,0 +1,34 @@
+description: >
+    Observe successful dump entry actions without inferring them from object
+    destruction. This interface is hosted at the dump manager root. Delivery
+    is best effort to connected observers; it is not a persistent audit log.
+
+signals:
+    - name: Completed
+      description: >
+          A Delete operation removed its local data successfully, or an
+          Offloaded property changed from false to true after acknowledged
+          transfer. Shutdown and restoration do not emit this signal.
+      properties:
+          - name: EventId
+            type: string
+            description: >
+                An opaque identity unique to this action occurrence. An
+                observer may use it to deduplicate delivery.
+          - name: Action
+            type: string
+            description: >
+                Delete or Offload. Observers must ignore unknown actions.
+          - name: Entry
+            type: object_path
+            description: >
+                The entry's identity before removal. It need not still exist.
+          - name: DumpId
+            type: uint32
+            description: >
+                The manager-allocated dump identifier.
+          - name: FileName
+            type: string
+            description: >
+                The final artifact basename before the operation. Empty if
+                the entry had no completed local artifact.

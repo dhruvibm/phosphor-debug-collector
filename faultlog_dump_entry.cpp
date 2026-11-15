@@ -1,6 +1,7 @@
 #include "faultlog_dump_entry.hpp"
 
 #include <phosphor-logging/lg2.hpp>
+#include <xyz/openbmc_project/Common/error.hpp>
 
 namespace phosphor
 {
@@ -20,8 +21,8 @@ void Entry::delete_()
     }
     catch (const std::filesystem::filesystem_error& e)
     {
-        // Log Error message and continue
         lg2::error("Failed to delete dump file, errormsg: {ERROR}", "ERROR", e);
+        throw sdbusplus::xyz::openbmc_project::Common::Error::InternalFailure();
     }
 
     // Remove Dump entry D-bus object
