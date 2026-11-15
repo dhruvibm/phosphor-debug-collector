@@ -1,5 +1,6 @@
 #include "dump_entry.hpp"
 
+#include "dump_actions.hpp"
 #include "dump_manager.hpp"
 #include "dump_metadata.hpp"
 
@@ -25,6 +26,7 @@ using namespace phosphor::logging;
 
 void Entry::delete_()
 {
+    ActionReporter::report(DumpAction::Delete, objectPath, id, file);
     // Remove Dump entry D-bus object
     parent.erase(id);
 }
@@ -52,6 +54,8 @@ bool Entry::offloaded(bool value)
         }
     }
     const bool result = EntryIfaces::offloaded(value, !published);
+    if (published && value && (!wasOffloaded || offloadActionPending))
+        ActionReporter::report(DumpAction::Offload, objectPath, id, file);
     offloadNeedsConfirmation = false;
     offloadActionPending = false;
     return result;

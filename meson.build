@@ -190,6 +190,7 @@ foreach extra_yaml : get_option('dump-type-yaml-files')
 endforeach
 
 phosphor_dump_manager_sources = [
+    'dump_actions.cpp',
     'dump_entry.cpp',
     'dump_metadata.cpp',
     'dump_manager.cpp',
@@ -206,6 +207,7 @@ phosphor_dump_manager_sources = [
 ]
 
 phosphor_dump_manager_dependency = [
+    libsystemd,
     phosphor_dbus_interfaces_dep,
     sdbusplus_dep,
     sdeventplus_dep,

@@ -2,14 +2,19 @@
 #include "dump-extensions/openpower-dumps/entry_storage.hpp"
 #include "dump-extensions/openpower-dumps/op_dump_util.hpp"
 #include "dump-extensions/openpower-dumps/openpower_dump_entry.hpp"
+#include "dump_actions.hpp"
 #include "fsync_fault.hpp"
 
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <sdbusplus/bus/match.hpp>
 #include <sdbusplus/server/manager.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <thread>
@@ -62,9 +67,12 @@ class Entries : public testing::Test
         bus->attach_event(event.get(), SD_EVENT_PRIORITY_NORMAL);
         objects = std::make_unique<sdbusplus::server::manager_t>(
             *bus, "/xyz/openbmc_project/dump");
+        reporter = std::make_unique<phosphor::dump::ActionReporter>(
+            *bus, "/xyz/openbmc_project/dump");
     }
     void TearDown() override
     {
+        reporter.reset();
         dump_test::clearSyncFault();
         objects.reset();
         bus->detach_event();
@@ -107,6 +115,15 @@ class Entries : public testing::Test
         for (unsigned i = 0; i < count; ++i)
             ASSERT_GE(sd_event_run(event.get(), 1000), 0);
     }
+    static void drain(sdbusplus::bus_t& connection)
+    {
+        for (unsigned i = 0; i < 30; ++i)
+        {
+            connection.process_discard();
+            connection.wait(std::chrono::microseconds(1000));
+        }
+    }
+    std::unique_ptr<phosphor::dump::ActionReporter> reporter;
     std::filesystem::path root;
     std::unique_ptr<sdbusplus::bus_t> bus;
     phosphor::dump::EventPtr event;
@@ -587,4 +604,96 @@ TEST_F(Entries, FailedInitialRecordRemovesOnlyItsOwnedEmptyShell)
     EXPECT_FALSE(std::filesystem::exists(root / "B0000001"));
     EXPECT_EQ(storage::readHighWater(root), 1);
     EXPECT_EQ(create(*current, staged()) & DUMP_ID_VALUE_MASK, 2);
+}
+
+TEST_F(Entries, UncertainOffloadIsVisibleButNotAcknowledgedUntilRetry)
+{
+    auto current = manager();
+    const auto id = create(*current, staged(false));
+    const auto file = artifact(id, false);
+    pump();
+    const auto record = file.parent_path() / ".preserve" / OP_SERIAL_FILE;
+    auto observer = sdbusplus::bus::new_bus();
+    unsigned actions{};
+    sdbusplus::bus::match_t match(
+        observer,
+        "type='signal',interface='xyz.openbmc_project.Dump.Actions',member='Completed'",
+        [&](sdbusplus::message_t&) { ++actions; });
+    dump_test::failDirectorySyncAfter();
+    EXPECT_THROW(current->at(id).offloaded(true),
+                 sdbusplus::exception::SdBusError);
+    EXPECT_TRUE(current->at(id).offloaded());
+    EXPECT_EQ(storage::readJson(record).at("offloaded"), true);
+    drain(observer);
+    EXPECT_EQ(actions, 0);
+    EXPECT_NO_THROW(current->at(id).offloaded(true));
+    drain(observer);
+    EXPECT_EQ(actions, 1);
+    EXPECT_NO_THROW(current->at(id).offloaded(true));
+    drain(observer);
+    EXPECT_EQ(actions, 1);
+}
+
+TEST_F(Entries, UncertainOffloadUriRetryUsesOneMetadataTransaction)
+{
+    auto current = manager();
+    const auto id = create(*current, staged(false));
+    const auto file = artifact(id, false);
+    pump();
+    const auto record = file.parent_path() / ".preserve" / OP_SERIAL_FILE;
+    auto transfer = [&](const std::string& uri) {
+        std::atomic<bool> received{false};
+        std::jthread receiver([&] {
+            for (unsigned attempt = 0; attempt < 500; ++attempt)
+            {
+                const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+                if (fd < 0)
+                    return;
+                sockaddr_un address{};
+                address.sun_family = AF_UNIX;
+                std::strncpy(address.sun_path, uri.c_str(),
+                             sizeof(address.sun_path) - 1);
+                if (::connect(fd, reinterpret_cast<sockaddr*>(&address),
+                              sizeof(address)) == 0)
+                {
+                    char buffer[128]{};
+                    const auto count = ::read(fd, buffer, sizeof(buffer));
+                    received = count == 17 &&
+                               std::string(buffer, 17) == "real dump payload";
+                    ::close(fd);
+                    return;
+                }
+                ::close(fd);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        std::exception_ptr failure;
+        try
+        {
+            current->at(id).initiateOffload(uri);
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+        }
+        receiver.join();
+        EXPECT_TRUE(received);
+        if (failure)
+            std::rethrow_exception(failure);
+    };
+    const auto first = (root / "first.sock").string();
+    dump_test::failDirectorySyncAfter();
+    EXPECT_THROW(transfer(first),
+                 sdbusplus::xyz::openbmc_project::Common::Error::Unavailable);
+    EXPECT_EQ(current->at(id).offloadUri(), first);
+    EXPECT_EQ(storage::readJson(record).at("offloadUri"), first);
+    const auto second = (root / "second.sock").string();
+    // A second write would now fail before replacement. The URI and true
+    // acknowledgement must instead be committed by one prospective write.
+    dump_test::failFileSyncAfter(1);
+    EXPECT_NO_THROW(transfer(second));
+    dump_test::clearSyncFault();
+    EXPECT_EQ(current->at(id).offloadUri(), second);
+    EXPECT_EQ(storage::readJson(record).at("offloadUri"), second);
+    EXPECT_TRUE(current->at(id).offloaded());
 }
