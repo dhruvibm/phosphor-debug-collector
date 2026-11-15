@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 import unittest
 
-
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("map_gen", ROOT / "map_gen.py")
 map_gen = importlib.util.module_from_spec(spec)
@@ -28,16 +27,27 @@ class MapGenTest(unittest.TestCase):
         return path
 
     def mapping(self, name="Example", profile="example", category="BMC_DUMP"):
-        return (f"- xyz.openbmc_project.Dump.Create.DumpType.{name}:\n"
-                f"      - {profile}\n      - {category}\n")
+        return (
+            f"- xyz.openbmc_project.Dump.Create.DumpType.{name}:\n"
+            f"      - {profile}\n      - {category}\n"
+        )
 
     def test_additional_input_preserves_default_order(self):
         extra = self.yaml("extra.yaml", self.mapping())
         defaults = map_gen.load_dump_types([ROOT / "example_dump_types.yaml"])
-        merged = map_gen.load_dump_types([ROOT / "example_dump_types.yaml", extra])
+        merged = map_gen.load_dump_types(
+            [ROOT / "example_dump_types.yaml", extra]
+        )
         self.assertEqual(merged[:-1], defaults)
-        self.assertEqual(merged[-1], {
-            "xyz.openbmc_project.Dump.Create.DumpType.Example": ["example", "BMC_DUMP"]})
+        self.assertEqual(
+            merged[-1],
+            {
+                "xyz.openbmc_project.Dump.Create.DumpType.Example": [
+                    "example",
+                    "BMC_DUMP",
+                ]
+            },
+        )
 
     def test_duplicate_public_type_across_inputs_is_rejected(self):
         extra = self.yaml("extra.yaml", self.mapping("UserRequested"))
@@ -45,21 +55,35 @@ class MapGenTest(unittest.TestCase):
             map_gen.load_dump_types([ROOT / "example_dump_types.yaml", extra])
 
     def test_duplicate_yaml_keys_are_rejected(self):
-        extra = self.yaml("extra.yaml", "- x.y: [example, BMC_DUMP]\n  x.y: [other, BMC_DUMP]\n")
+        extra = self.yaml(
+            "extra.yaml",
+            "- x.y: [example, BMC_DUMP]\n  x.y: [other, BMC_DUMP]\n",
+        )
         with self.assertRaises(ValueError):
             map_gen.load_dump_types([extra])
 
     def test_invalid_profile_or_category_is_rejected(self):
-        for profile, category in (("../escape", "BMC_DUMP"), ("BadCase", "BMC_DUMP"),
-                                  ("example", 'BMC_DUMP"'), ("example", "[BMC_DUMP]")):
+        for profile, category in (
+            ("../escape", "BMC_DUMP"),
+            ("BadCase", "BMC_DUMP"),
+            ("example", 'BMC_DUMP"'),
+            ("example", "[BMC_DUMP]"),
+        ):
             with self.subTest(profile=profile, category=category):
-                extra = self.yaml("extra.yaml", self.mapping(profile=profile, category=category))
+                extra = self.yaml(
+                    "extra.yaml",
+                    self.mapping(profile=profile, category=category),
+                )
                 with self.assertRaises((ValueError, map_gen.yaml.YAMLError)):
                     map_gen.load_dump_types([extra])
 
     def test_malformed_shapes_are_rejected(self):
-        for content in ("x.y: [example, BMC_DUMP]", "- x.y: [example]", "- scalar",
-                        "- x.y: [example, BMC_DUMP]\n  x.z: [other, BMC_DUMP]"):
+        for content in (
+            "x.y: [example, BMC_DUMP]",
+            "- x.y: [example]",
+            "- scalar",
+            "- x.y: [example, BMC_DUMP]\n  x.z: [other, BMC_DUMP]",
+        ):
             with self.subTest(content=content):
                 with self.assertRaises(ValueError):
                     map_gen.load_dump_types([self.yaml("extra.yaml", content)])

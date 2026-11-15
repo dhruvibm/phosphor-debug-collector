@@ -10,7 +10,6 @@ import tarfile
 import tempfile
 import unittest
 
-
 SOURCE = Path(__file__).resolve().parents[1] / "tools" / "dreport.d"
 
 
@@ -29,8 +28,10 @@ class DreportTest(unittest.TestCase):
         self.engine = self.root / "dreport"
         # Redirect installation constants without adding test-only runtime APIs.
         engine = (SOURCE / "dreport").read_text()
-        engine = engine.replace('DREPORT_SOURCE="/usr/share/dreport.d"',
-                                f'DREPORT_SOURCE="{self.share}"')
+        engine = engine.replace(
+            'DREPORT_SOURCE="/usr/share/dreport.d"',
+            f'DREPORT_SOURCE="{self.share}"',
+        )
         engine = engine.replace('TMP_DIR="/tmp"', f'TMP_DIR="{self.tmp}"')
         self.engine.write_text(engine)
         self.engine.chmod(0o755)
@@ -49,25 +50,42 @@ class DreportTest(unittest.TestCase):
 
     def run_dreport(self, *args, check=True):
         result = subprocess.run(
-            [str(self.engine), "--name", "collection", "--dir",
-             str(self.output), "--quiet", *args],
-            env=self.env, text=True, capture_output=True, timeout=10,
+            [
+                str(self.engine),
+                "--name",
+                "collection",
+                "--dir",
+                str(self.output),
+                "--quiet",
+                *args,
+            ],
+            env=self.env,
+            text=True,
+            capture_output=True,
+            timeout=10,
         )
         if check:
-            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(
+                result.returncode, 0, result.stderr + result.stdout
+            )
         return result
 
     def archive_members(self):
         with tarfile.open(self.output / "collection.tar.xz") as archive:
-            return {member.name: archive.extractfile(member).read()
-                    for member in archive if member.isfile()}
+            return {
+                member.name: archive.extractfile(member).read()
+                for member in archive
+                if member.isfile()
+            }
 
     def assert_no_job_scratch(self):
         self.assertFalse(list(self.tmp.glob(".dreport-job.*")))
 
     def test_default_archive_cleans_up_after_publication(self):
         self.run_dreport()
-        self.assertEqual(self.archive_members()["collection/payload"], b"payload")
+        self.assertEqual(
+            self.archive_members()["collection/payload"], b"payload"
+        )
         self.assertFalse((self.tmp / "collection").exists())
         self.assertFalse((self.tmp / "collection.tar.xz").exists())
         self.assertFalse(list(self.output.glob(".dreport.*")))
@@ -185,25 +203,37 @@ class DreportTest(unittest.TestCase):
     def test_optional_plugin_failure_keeps_other_diagnostics(self):
         self.script(self.share / "pl_user.d/E0failure", "exit 11\n")
         self.run_dreport()
-        self.assertEqual(self.archive_members()["collection/payload"], b"payload")
+        self.assertEqual(
+            self.archive_members()["collection/payload"], b"payload"
+        )
 
     def test_installed_custom_profile_runs_in_priority_order(self):
-        profile = self.profile("custom_1", 'printf first >> "$name_dir/order"\n')
-        self.script(profile / "E2later", 'printf second >> "$name_dir/order"\n')
+        profile = self.profile(
+            "custom_1", 'printf first >> "$name_dir/order"\n'
+        )
+        self.script(
+            profile / "E2later", 'printf second >> "$name_dir/order"\n'
+        )
         self.run_dreport("--type", "custom_1")
-        self.assertEqual(self.archive_members()["collection/order"], b"firstsecond")
+        self.assertEqual(
+            self.archive_members()["collection/order"], b"firstsecond"
+        )
 
     def test_empty_installed_profile_is_valid(self):
         (self.share / "pl_empty.d").mkdir()
         self.run_dreport("--type", "empty")
         members = self.archive_members()
-        self.assertIn(b"Type:          empty", members["collection/summary.log"])
+        self.assertIn(
+            b"Type:          empty", members["collection/summary.log"]
+        )
         self.assertNotIn("collection/dreport.log", members)
 
     def test_missing_profile_falls_back_to_summary(self):
         self.run_dreport("--type", "missing")
         members = self.archive_members()
-        self.assertIn(b"Type:          summary", members["collection/summary.log"])
+        self.assertIn(
+            b"Type:          summary", members["collection/summary.log"]
+        )
         self.assertNotIn("collection/payload", members)
 
     def test_profile_path_traversal_cannot_run_plugin(self):
@@ -212,32 +242,52 @@ class DreportTest(unittest.TestCase):
 
     def test_core_pid_preparation_reaches_all_plugins(self):
         self.profile("core", 'printf "%s" "$pid" > "$name_dir/pid"\n')
-        self.run_dreport("--type", "core", "--path",
-                         "/var/lib/systemd/coredump/core.test.0.bootid.321.1000000")
+        self.run_dreport(
+            "--type",
+            "core",
+            "--path",
+            "/var/lib/systemd/coredump/core.test.0.bootid.321.1000000",
+        )
         self.assertEqual(self.archive_members()["collection/pid"], b"321")
 
     def test_elog_preparation_reaches_all_plugins(self):
         self.script(self.bin / "busctl", "printf 'as 1 \"_PID=456\"'\n")
-        self.profile("elog", 'printf "%s:%s" "$pid" "$elog_id" > "$name_dir/elog"\n')
-        self.run_dreport("--type", "elog", "--path", "/xyz/openbmc_project/logging/entry/99")
+        self.profile(
+            "elog", 'printf "%s:%s" "$pid" "$elog_id" > "$name_dir/elog"\n'
+        )
+        self.run_dreport(
+            "--type", "elog", "--path", "/xyz/openbmc_project/logging/entry/99"
+        )
         self.assertEqual(self.archive_members()["collection/elog"], b"456:99")
 
     def test_request_snapshot_is_archived_without_evaluation(self):
         marker = self.root / "executed"
         value = f"quote'\"=\nnew line $(touch {marker}); `touch {marker}`"
-        snapshot = {"version": 1, "requested": {"DumpType": value,
-                    "FilePath": "", "ErrorType": None, "EventId": "42",
-                    "OriginatorId": "one=two", "OriginatorType": "external"},
-                    "effective": {"collectionProfile": "user"}}
+        snapshot = {
+            "version": 1,
+            "requested": {
+                "DumpType": value,
+                "FilePath": "",
+                "ErrorType": None,
+                "EventId": "42",
+                "OriginatorId": "one=two",
+                "OriginatorType": "external",
+            },
+            "effective": {"collectionProfile": "user"},
+        }
         self.run_dreport("--extra", json.dumps(snapshot))
         members = self.archive_members()
-        self.assertEqual(json.loads(members["collection/createdump_params.json"]), snapshot)
+        self.assertEqual(
+            json.loads(members["collection/createdump_params.json"]), snapshot
+        )
         self.assertFalse(marker.exists())
 
     def test_request_snapshot_reaches_empty_custom_profile(self):
         (self.share / "pl_empty.d").mkdir()
         self.run_dreport("--type", "empty", "--extra", '{"requested":{}}')
-        self.assertIn("collection/createdump_params.json", self.archive_members())
+        self.assertIn(
+            "collection/createdump_params.json", self.archive_members()
+        )
 
 
 if __name__ == "__main__":
