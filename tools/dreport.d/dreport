@@ -47,7 +47,7 @@ declare -rx TYPE_CHECKSTOP="checkstop"
 declare -rx TYPE_RAMOOPS="ramoops"
 declare -rx SUMMARY_LOG="summary.log"
 declare -rx DREPORT_LOG="dreport.log"
-declare -rx TMP_DIR="/tmp"
+declare -x TMP_DIR="/tmp"
 EPOCHTIME=$(date +"%s")
 declare -rx EPOCHTIME
 declare -rx TIME_STAMP="date -u"
@@ -79,10 +79,17 @@ declare -x summary_log=""
 declare -x cur_dump_size=0
 declare -x pid=$ZERO
 declare -x elog_id=""
+declare -x dreport_cleanup_queue=""
+declare dreport_job_dir=""
+declare dreport_core_source=""
+declare dreport_core_identity=""
+declare -a dreport_cleanup_paths=()
+declare -a dreport_cleanup_identities=()
 
 #Source dreport common functions
 # shellcheck source=tools/dreport.d/include.d/functions
 . "$DREPORT_INCLUDE"/functions
+trap cleanup_job EXIT
 
 # @brief Initiate data collection based on the type.
 # @return 0 on success, error code otherwise
@@ -185,20 +192,34 @@ function initialize()
         name=$"obmcdump_"$dump_id"_$EPOCHTIME"
     fi
 
-    #Create temporary data directory.
-    if ! mkdir -p "$TMP_DIR/$name"; then
-        echo "Error: Failed to create the temporary directory."
-        return $RESOURCE_UNAVAILABLE;
+    # Names are archive basenames, never paths outside the private job.
+    if [[ "$name" == */* || "$name" == "." || "$name" == ".." ]]; then
+        echo "Error: Archive name must be a basename."
+        return "$RESOURCE_UNAVAILABLE"
     fi
-
-    #name directory
+    if ! dreport_job_dir=$(mktemp -d "$TMP_DIR/.dreport-job.XXXXXX"); then
+        echo "Error: Failed to create the temporary job directory."
+        return "$RESOURCE_UNAVAILABLE"
+    fi
+    # Extensions and header helpers must also use this job's private scratch.
+    TMP_DIR="$dreport_job_dir"
     name_dir="$TMP_DIR/$name"
+    if ! mkdir -- "$name_dir"; then
+        return "$RESOURCE_UNAVAILABLE"
+    fi
 
     #dreport log file
     dreport_log="$name_dir/$DREPORT_LOG"
 
     #summary log file
     summary_log="$name_dir/$SUMMARY_LOG"
+
+    # Child plugins may register sources, but this control file is never part
+    # of the archive. The parent alone approves and executes cleanup.
+    if ! dreport_cleanup_queue=$(mktemp "$TMP_DIR/.dreport-cleanup.XXXXXX"); then
+        log_error "Could not create the deferred cleanup queue"
+        return "$RESOURCE_UNAVAILABLE"
+    fi
 
     #Type
     if ! { [[ $dump_type = "$TYPE_USER" ]] || \
@@ -227,50 +248,50 @@ function package()
 {
     if ! mkdir -p "$dump_dir"; then
         log_error "Could not create the destination directory $dump_dir"
-        dump_dir=$TMP_DIR
+        return "$RESOURCE_UNAVAILABLE"
     fi
 
-    #tar and compress the files.
-    create_archive "$name_dir" "$(dirname "$name_dir")" "$(basename "$name_dir")"
+    if ! create_archive "$name_dir" "$(dirname "$name_dir")" "$(basename "$name_dir")"; then
+        log_error "Could not create the compressed tar file"
+        return "$INTERNAL_FAILURE"
+    fi
 
     if [ -f "$HEADER_EXTENSION" ]; then
-        echo "Adding Dump Header :"$HEADER_EXTENSION
-        ("$HEADER_EXTENSION")
-        # shellcheck disable=SC2002
-        # gendumpheader was moved to openpower-debug-collector (commit 94bc05fc).
-        # It is unclear if this code path is still used.
-        cat "$ARCHIVE_PATH" | tee -a "/tmp/dumpheader_$EPOCHTIME" > /dev/null
-        mv "/tmp/dumpheader_$EPOCHTIME" "$ARCHIVE_PATH"
+        echo "Adding Dump Header: $HEADER_EXTENSION"
+        if ! "$HEADER_EXTENSION" || \
+            ! cat "$ARCHIVE_PATH" >> "$TMP_DIR/dumpheader_$EPOCHTIME" || \
+            ! mv "$TMP_DIR/dumpheader_$EPOCHTIME" "$ARCHIVE_PATH"; then
+            log_error "Could not add the dump header"
+            return "$INTERNAL_FAILURE"
+        fi
     fi
 
-    # shellcheck disable=SC2181
-    # TODO: Refactor needed, create_archive is executed in both branches.
-    # This check captures the exit status of whichever branch ran.
-    # To be fixed in a separate patch.
-    if [ $? -ne 0 ]; then
-        echo "$($TIME_STAMP)" "Could not create the compressed tar file"
-        rm -r "$name_dir"
-        return $INTERNAL_FAILURE
+    if [ "$TMP_DIR" != "${dump_dir%/}" ]; then
+        # Publish only a complete archive. Keep the descriptor open across the
+        # rename so the manager receives CLOSE_WRITE on the final name.
+        local pending archive_fd
+        if ! pending=$(mktemp "$dump_dir/.dreport.XXXXXX"); then
+            return "$RESOURCE_UNAVAILABLE"
+        fi
+        if ! exec {archive_fd}> "$pending"; then
+            rm -f "$pending"
+            return "$RESOURCE_UNAVAILABLE"
+        fi
+        if ! cat "$ARCHIVE_PATH" >&"$archive_fd" || \
+            ! mv "$pending" "$dump_dir/$(basename "$ARCHIVE_PATH")"; then
+            exec {archive_fd}>&-
+            rm -f "$pending"
+            log_error "Could not publish the archive"
+            return "$INTERNAL_FAILURE"
+        fi
+        exec {archive_fd}>&-
+        rm -f "$ARCHIVE_PATH"
     fi
 
-    #remove the temporary name specific directory
+    # The EXIT handler also cleans this job after any packaging failure.
     rm -r "$name_dir"
-
     echo "$($TIME_STAMP)" "Report is available in $dump_dir"
-
-    if [ "$TMP_DIR" == "$dump_dir" ] || [ "$TMP_DIR/" == "$dump_dir" ]; then
-        return $SUCCESS
-    fi
-
-    #copy the compressed tar file into the destination
-    if ! cp "$ARCHIVE_PATH" "$dump_dir"; then
-        echo "Failed to copy the $ARCHIVE_PATH to $dump_dir"
-        rm "$ARCHIVE_PATH"
-        return $INTERNAL_FAILURE
-    fi
-
-    #Remove the temporary copy of the file
-    rm "$ARCHIVE_PATH"
+    return "$SUCCESS"
 }
 
 # A platform can replace the complete packaging implementation. Source the
@@ -290,7 +311,13 @@ function main()
     result=$?
     if [[ ${result} -ne $SUCCESS ]]; then
         echo "$($TIME_STAMP)" "Error: Failed to initialize, Exiting"
-        exit;
+        return "$result"
+    fi
+
+    if [ "$dump_type" = "$TYPE_CORE" ]; then
+        dreport_core_source="$optional_path"
+        dreport_core_identity=$(cleanup_file_identity "$optional_path") || \
+            dreport_core_identity=""
     fi
 
     #Initialize the summary log
@@ -299,14 +326,16 @@ function main()
     #collect data based on the type.
     collect_data
 
+    prepare_source_cleanup
     package  #package the dump
     result=$?
     if [[ ${result} -ne $SUCCESS ]]; then
         echo "$($TIME_STAMP)" "Error: Failed to package, Exiting"
     else
+        complete_source_cleanup
         echo "$($TIME_STAMP)" "Successfully completed"
-        exit;
     fi
+    return "$result"
 }
 
 TEMP=$(getopt -o n:d:i:t:s:p:vqh \

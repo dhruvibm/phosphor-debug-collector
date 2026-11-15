@@ -8,6 +8,7 @@
 #include "xyz/openbmc_project/Dump/Create/error.hpp"
 
 #include <sys/inotify.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <phosphor-logging/elog-errors.hpp>
@@ -17,6 +18,7 @@
 #include <sdeventplus/source/base.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 
@@ -113,6 +115,7 @@ uint32_t Manager::captureDump(DumpTypes type, const std::string& path)
     // Get Dump size.
     auto size = getAllowedSize();
 
+    const auto id = lastEntryId + 1;
     pid_t pid = fork();
 
     if (pid == 0)
@@ -136,7 +139,18 @@ uint32_t Manager::captureDump(DumpTypes type, const std::string& path)
     }
     else if (pid > 0)
     {
-        Child::Callback callback = [this, type, pid](Child&, const siginfo_t*) {
+        Child::Callback callback = [this, type, pid,
+                                    id](Child&, const siginfo_t* info) {
+            if (info->si_code != CLD_EXITED || info->si_status != EXIT_SUCCESS)
+            {
+                lg2::error("BMC dump worker failed: ID: {ID}, code: {CODE}, "
+                           "status: {STATUS}",
+                           "ID", id, "CODE", info->si_code, "STATUS",
+                           info->si_status);
+            }
+            // Directory creation and publication may both have happened while
+            // the event loop was busy, before its child watch was installed.
+            reconcileEntry(id);
             if (type == DumpTypes::USER)
             {
                 lg2::info("User initiated dump completed, resetting flag");
@@ -146,10 +160,9 @@ uint32_t Manager::captureDump(DumpTypes type, const std::string& path)
         };
         try
         {
-            childPtrMap.emplace(pid,
-                                std::make_unique<Child>(eventLoop.get(), pid,
-                                                        WEXITED | WSTOPPED,
-                                                        std::move(callback)));
+            childPtrMap.emplace(
+                pid, std::make_unique<Child>(eventLoop.get(), pid, WEXITED,
+                                             std::move(callback)));
         }
         catch (const sdeventplus::SdEventError& ex)
         {
@@ -158,6 +171,11 @@ uint32_t Manager::captureDump(DumpTypes type, const std::string& path)
                 "Error occurred during the sdeventplus::source::Child creation "
                 "ex: {ERROR}",
                 "ERROR", ex);
+            // No event source owns this child. Stop and reap it before
+            // reporting failure, so an untracked worker cannot publish later.
+            kill(pid, SIGKILL);
+            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR)
+            {}
             elog<InternalFailure>();
         }
     }
@@ -169,6 +187,53 @@ uint32_t Manager::captureDump(DumpTypes type, const std::string& path)
         elog<InternalFailure>();
     }
     return ++lastEntryId;
+}
+
+void Manager::reconcileEntry(uint32_t id)
+{
+    auto entry = entries.find(id);
+    // A user may have removed the entry or the file watch may already have
+    // completed it. Never recreate it or replace an existing terminal state.
+    if (entry == entries.end() ||
+        entry->second->status() != OperationStatus::InProgress)
+    {
+        return;
+    }
+
+    const auto directory = std::filesystem::path(dumpDir) / std::to_string(id);
+    try
+    {
+        if (std::filesystem::is_directory(directory))
+        {
+            for (const auto& candidate :
+                 std::filesystem::directory_iterator(directory))
+            {
+                if (candidate.path().filename().string().starts_with(".") ||
+                    !candidate.is_regular_file())
+                {
+                    continue;
+                }
+                const auto details = extractDumpDetails(candidate.path());
+                if (details && std::get<0>(*details) == id)
+                {
+                    createEntry(candidate.path());
+                    break;
+                }
+            }
+        }
+    }
+    catch (const std::exception& error)
+    {
+        lg2::error("Failed to reconcile BMC dump {ID}: {ERROR}", "ID", id,
+                   "ERROR", error);
+    }
+    removeWatch(directory);
+    if (entry->second->status() == OperationStatus::InProgress)
+    {
+        lg2::error("BMC dump worker exited without a final archive: {ID}", "ID",
+                   id);
+        entry->second->status(OperationStatus::Failed);
+    }
 }
 
 void Manager::createEntry(const std::filesystem::path& file)
@@ -228,12 +293,14 @@ void Manager::watchCallback(const UserMap& fileInfo)
         {
             if (!std::filesystem::is_directory(i.first))
             {
-                // Don't require filename to be passed, as the path
-                // of dump directory is stored in the childWatchMap
-                removeWatch(i.first.parent_path());
-
-                // dump file is written now create D-Bus entry
-                createEntry(i.first);
+                // Ignore temporary files closed before atomic publication.
+                // Keep watching until a complete, named archive arrives.
+                if (!i.first.filename().string().starts_with(".") &&
+                    extractDumpDetails(i.first))
+                {
+                    removeWatch(i.first.parent_path());
+                    createEntry(i.first);
+                }
             }
             else
             {
@@ -244,6 +311,27 @@ void Manager::watchCallback(const UserMap& fileInfo)
         else if ((IN_CREATE == i.second) &&
                  std::filesystem::is_directory(i.first))
         {
+            // A queued directory event can follow terminal child
+            // reconciliation. Such an entry no longer needs a watch for a close
+            // already missed.
+            const auto name = i.first.filename().string();
+            uint32_t id = 0;
+            const auto [end, error] =
+                std::from_chars(name.data(), name.data() + name.size(), id);
+            if (error == std::errc{} && end == name.data() + name.size())
+            {
+                auto entry = entries.find(id);
+                if (entry != entries.end())
+                {
+                    const auto state = entry->second->status();
+                    if (state == OperationStatus::Completed ||
+                        state == OperationStatus::Failed ||
+                        state == OperationStatus::Aborted)
+                    {
+                        continue;
+                    }
+                }
+            }
             auto watchObj = std::make_unique<Watch>(
                 eventLoop, IN_NONBLOCK, IN_CLOSE_WRITE, EPOLLIN, i.first,
                 std::bind(

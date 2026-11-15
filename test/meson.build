@@ -48,3 +48,5 @@ foreach t, sources : tests
         workdir: meson.current_source_dir(),
     )
 endforeach
+
+test('dreport', python, args: files('dreport_test.py'))

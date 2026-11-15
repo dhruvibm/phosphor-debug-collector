@@ -65,3 +65,32 @@ copying it to `dump_dir`, removing the temporary collection directory and
 returning one of the standard dreport error codes. The collection and argument
 handling remain common. If the extension is not installed, dreport uses its
 default packaging implementation.
+
+The packaging function must return a nonzero status when initialization,
+compression or publication fails. The engine gives each job a private scratch
+directory and removes its partial archives and collection on failure. Producer-owned input files are not removed
+on failure. It publishes a complete archive with a rename before closing
+its output descriptor, so the dump manager observes the final filename only after
+all bytes are copied. A platform replacement must preserve this close-after-rename
+contract. `TMP_DIR` is exported as private per-job scratch; extensions must put
+temporary output there and finish persistent publication before returning.
+Individual collection plugins may fail without discarding other collected diagnostics.
+
+## Failed-job scratch cleanup
+
+Collection names remain archive basenames, while each invocation uses a separate
+private directory below the temporary root. Even concurrent jobs with the same
+name cannot clean each other's data. Normal exits remove only that job's scratch,
+including header and partial archive files; producer core and raw dump inputs
+remain outside this ownership boundary. Packaging extensions must not use the
+private scratch directory as their final publication destination.
+
+If packaging fails after the producer removes or changes a core source, cleanup
+preserves its staged bytes in a new `.dreport-core-recovered.*` file beside the
+source, without overwriting a replacement or triggering another `core.*`
+discovery. If that recovery cannot be written, only the exceptional staged core
+is retained and its path is logged. Normal repeated
+failures therefore leave no duplicate scratch copies. A hard bound cannot be
+promised for sole surviving cores when persistent storage is unavailable; those
+exceptions require operator recovery. SIGKILL or power loss can also bypass the
+exit handler. Cleanup never deletes another job or the producer's original.
