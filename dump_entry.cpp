@@ -1,6 +1,7 @@
 #include "dump_entry.hpp"
 
 #include "dump_manager.hpp"
+#include "dump_metadata.hpp"
 
 #include <fcntl.h>
 
@@ -26,6 +27,44 @@ void Entry::delete_()
 {
     // Remove Dump entry D-bus object
     parent.erase(id);
+}
+
+bool Entry::offloaded(bool value)
+{
+    const bool wasOffloaded = EntryIfaces::offloaded();
+    if (published && (value != wasOffloaded || offloadNeedsConfirmation))
+    {
+        EntryIfaces::offloaded(value, true);
+        const auto result = persistState(status());
+        EntryIfaces::offloaded(wasOffloaded, true);
+        if (result == PersistenceResult::notCommitted)
+            throwPropertyUnavailable("Cannot commit dump offload metadata");
+        if (result == PersistenceResult::durabilityUnknown)
+        {
+            // The replacement is visible. Expose its value, report uncertainty
+            // and require an idempotent retry before acknowledging the action.
+            EntryIfaces::offloaded(value);
+            offloadNeedsConfirmation = true;
+            offloadActionPending = offloadActionPending ||
+                                   (value && !wasOffloaded);
+            throwPropertyUnavailable(
+                "Offload metadata replaced; durability unconfirmed, retry");
+        }
+    }
+    const bool result = EntryIfaces::offloaded(value, !published);
+    offloadNeedsConfirmation = false;
+    offloadActionPending = false;
+    return result;
+}
+
+void Entry::throwPropertyUnavailable(const char* reason)
+{
+    // Property callbacks marshal internal SdBusError even when an older
+    // generated interface does not yet declare this property error.
+    sd_bus_error error = SD_BUS_ERROR_NULL;
+    sd_bus_error_set(&error, "xyz.openbmc_project.Common.Error.Unavailable",
+                     reason);
+    throw sdbusplus::exception::SdBusError(&error, "Dump property update");
 }
 
 sdbusplus::message::unix_fd Entry::getFileHandle()
@@ -66,6 +105,15 @@ sdbusplus::message::unix_fd Entry::getFileHandle()
 
 void Entry::serialize()
 {
+    persistState(status());
+}
+
+PersistenceResult Entry::persistState(OperationStatus persistedStatus)
+{
+    if (file.empty() || !restoredMetadataSafe)
+    {
+        return lastPersistenceResult = PersistenceResult::notCommitted;
+    }
     // Folder for serialized entry
     std::filesystem::path dir = file.parent_path() / PRESERVE;
 
@@ -73,101 +121,105 @@ void Entry::serialize()
     std::filesystem::path serializePath = dir / SERIAL_FILE;
     try
     {
-        if (!std::filesystem::exists(dir))
-        {
-            std::filesystem::create_directories(dir);
-        }
-
-        std::ofstream os(serializePath, std::ios::binary);
-        if (!os.is_open())
-        {
-            lg2::error("Failed to open file for serialization: {PATH} ", "PATH",
-                       serializePath);
-            return;
-        }
         nlohmann::json j;
         j["version"] = CLASS_SERIALIZATION_VERSION;
         j["dumpId"] = id;
         j["originatorId"] = originatorId();
         j["originatorType"] = originatorType();
         j["startTime"] = startTime();
-
-        os << j.dump(4);
+        j["status"] = persistedStatus;
+        j["size"] = size();
+        j["elapsed"] = elapsed();
+        j["completedTime"] = completedTime();
+        j["offloaded"] = offloaded();
+        writeJsonAtomically(serializePath, j);
+        return lastPersistenceResult = PersistenceResult::durable;
+    }
+    catch (const MetadataDurabilityError& error)
+    {
+        lg2::error("Metadata replacement needs synchronization: {PATH} {ERROR}",
+                   "PATH", serializePath, "ERROR", error);
+        return lastPersistenceResult = PersistenceResult::durabilityUnknown;
     }
     catch (const std::exception& e)
     {
         lg2::error("Serialization error: {PATH} {ERROR} ", "PATH",
                    serializePath, "ERROR", e);
 
-        // Remove the serialization folder if that got created
-        // Ignore the error since folder may not be created
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
+        return lastPersistenceResult = PersistenceResult::notCommitted;
     }
 }
 
 void Entry::deserialize(const std::filesystem::path& dumpPath)
 {
+    const auto path = dumpPath / PRESERVE / SERIAL_FILE;
+    restoredMetadataSafe = false;
     try
     {
-        // .preserve folder
-        std::filesystem::path dir = dumpPath / PRESERVE;
-        if (!std::filesystem::exists(dir))
+        if (!std::filesystem::exists(std::filesystem::symlink_status(path)))
         {
-            lg2::info("Serialization directory: {SERIAL_DIR} doesn't exist, "
-                      "skip deserialization",
-                      "SERIAL_DIR", dir);
+            // A genuine file-only legacy artifact may acquire metadata.
+            restoredMetadataSafe = true;
             return;
         }
-
-        // Serialized entry
-        std::filesystem::path serializePath = dir / SERIAL_FILE;
-        std::ifstream is(serializePath, std::ios::binary);
-        if (!is.is_open())
+        if (std::filesystem::is_symlink(
+                std::filesystem::symlink_status(path.parent_path())) ||
+            !std::filesystem::is_regular_file(
+                std::filesystem::symlink_status(path)))
+            throw std::runtime_error("metadata is not a regular local record");
+        std::ifstream stream(path);
+        const auto value = nlohmann::json::parse(stream);
+        auto unsignedField =
+            [&](const char* key, uint64_t maximum = UINT64_MAX) {
+                const auto& field = value.at(key);
+                if (!field.is_number_integer() ||
+                    (!field.is_number_unsigned() && field.get<int64_t>() < 0))
+                    throw std::runtime_error("invalid unsigned metadata field");
+                const auto result = field.get<uint64_t>();
+                if (result > maximum)
+                    throw std::runtime_error("metadata field out of range");
+                return result;
+            };
+        if (unsignedField("version", UINT32_MAX) !=
+                CLASS_SERIALIZATION_VERSION ||
+            unsignedField("dumpId", UINT32_MAX) != id)
+            throw std::runtime_error(
+                "unsupported metadata version or identity");
+        const auto originator = value.at("originatorId").get<std::string>();
+        const auto& originValue = value.at("originatorType");
+        const auto origin =
+            originValue.is_string()
+                ? EntryIfaces::convertOriginatorTypesFromString(
+                      originValue.get<std::string>())
+                : static_cast<originatorTypes>(
+                      unsignedField("originatorType", UINT32_MAX));
+        EntryIfaces::convertOriginatorTypesToString(origin);
+        const auto requestTime = unsignedField("startTime");
+        const auto acknowledged = value.value("offloaded", false);
+        for (const auto* field : {"size", "elapsed", "completedTime"})
+            if (value.contains(field))
+                unsignedField(field);
+        if (value.contains("status"))
         {
-            lg2::error("Failed to open file for deserialization: {PATH}",
-                       "PATH", serializePath);
-            return;
+            const auto state =
+                value.at("status").is_string()
+                    ? EntryIfaces::convertOperationStatusFromString(
+                          value.at("status").get<std::string>())
+                    : static_cast<OperationStatus>(
+                          unsignedField("status", UINT32_MAX));
+            EntryIfaces::convertOperationStatusToString(state);
         }
-        nlohmann::json j;
-        is >> j;
-
-        uint32_t version;
-        j.at("version").get_to(version);
-        if (version == CLASS_SERIALIZATION_VERSION)
-        {
-            uint32_t storedId;
-            j.at("dumpId").get_to(storedId);
-            if (storedId == id)
-            {
-                originatorId(j["originatorId"].get<std::string>());
-                originatorType(j["originatorType"].get<originatorTypes>());
-                startTime(j["startTime"].get<uint64_t>());
-            }
-            else
-            {
-                lg2::error("The id ({ID_IN_FILE}) is not matching the dump id "
-                           "({DUMPID}); skipping deserialization.",
-                           "ID_IN_FILE", storedId, "DUMPID", id);
-
-                // Id is not matching, this could be due to file corruption
-                // deleting the .preserve folder.
-                // Attempt to delete the folder and ignore any error.
-                std::error_code ec;
-                std::filesystem::remove_all(dir, ec);
-            }
-        }
-        else
-        {
-            lg2::error("The serialized file version and current class version"
-                       "doesn't match, skip deserialization {VERSION}",
-                       "VERSION", version);
-        }
+        // Decode/validate every retained property before changing any value.
+        originatorId(originator, true);
+        originatorType(origin, true);
+        startTime(requestTime, true);
+        EntryIfaces::offloaded(acknowledged, true);
+        restoredMetadataSafe = true;
     }
-    catch (const std::exception& e)
+    catch (const std::exception& error)
     {
-        lg2::error("Deserialization error: {PATH}, {ERROR}", "PATH", dumpPath,
-                   "ERROR", e);
+        lg2::error("Retaining invalid dump metadata {PATH}: {ERROR}", "PATH",
+                   path, "ERROR", error);
     }
 }
 

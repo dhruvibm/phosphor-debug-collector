@@ -20,6 +20,7 @@ if not gtest_dep.found() or not gmock_dep.found()
 endif
 
 tests = {
+    'dump_metadata_test': ['../dump_metadata.cpp', 'fsync_fault.cpp'],
     'core_dump_retry_test': ['../core_dump_retry.cpp'],
     'debug_inif_test': ['../dump_serialize.cpp'],
     'op_dump_policy_test': [],
@@ -32,6 +33,7 @@ foreach t, sources : tests
             t.underscorify(),
             t + '.cpp',
             sources,
+            link_args: t == 'dump_metadata_test' ? ['-Wl,--wrap=fsync'] : [],
             include_directories: ['.', '../'],
             implicit_include_directories: false,
             dependencies: [
@@ -40,6 +42,7 @@ foreach t, sources : tests
                 phosphor_dbus_interfaces_dep,
                 phosphor_logging_dep,
                 cereal_dep,
+                nlohmann_json_dep,
             ],
         ),
         workdir: meson.current_source_dir(),

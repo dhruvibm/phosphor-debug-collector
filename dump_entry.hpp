@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dump_metadata.hpp"
 #include "xyz/openbmc_project/Common/OriginatedBy/server.hpp"
 #include "xyz/openbmc_project/Common/Progress/server.hpp"
 #include "xyz/openbmc_project/Dump/Entry/server.hpp"
@@ -83,13 +84,14 @@ class Entry : public EntryIfaces
           const std::filesystem::path& file, OperationStatus dumpStatus,
           std::string originId, originatorTypes originType, Manager& parent) :
         EntryIfaces(bus, objPath.c_str(), EntryIfaces::action::emit_no_signals),
-        parent(parent), id(dumpId), file(file)
+        parent(parent), id(dumpId), file(file), entryBus(bus),
+        objectPath(objPath)
     {
-        originatorId(originId);
-        originatorType(originType);
+        originatorId(originId, true);
+        originatorType(originType, true);
 
-        size(dumpSize);
-        status(dumpStatus);
+        size(dumpSize, true);
+        status(dumpStatus, true);
 
         // If the object is created after the dump creation keep
         // all same as timeStamp
@@ -98,21 +100,24 @@ class Entry : public EntryIfaces
         // be updated once the dump is completed.
         if (dumpStatus == OperationStatus::Completed)
         {
-            elapsed(timeStamp);
-            startTime(timeStamp);
-            completedTime(timeStamp);
+            elapsed(timeStamp, true);
+            startTime(timeStamp, true);
+            completedTime(timeStamp, true);
         }
         else
         {
-            elapsed(0);
-            startTime(timeStamp);
-            completedTime(0);
+            elapsed(0, true);
+            startTime(timeStamp, true);
+            completedTime(0, true);
         }
     };
 
     /** @brief Delete this d-bus object.
      */
     void delete_() override;
+
+    using EntryIfaces::offloaded;
+    bool offloaded(bool value) override;
 
     /** @brief Method to initiate the offload of dump
      *  @param[in] uri - URI to offload dump
@@ -145,6 +150,19 @@ class Entry : public EntryIfaces
      */
     virtual void serialize();
 
+    /** @brief Commit metadata for a prospective status before signaling it. */
+    virtual PersistenceResult persistState(OperationStatus persistedStatus);
+
+    /** @brief Publish the fully initialized object once. */
+    void publish()
+    {
+        if (!published)
+        {
+            entryBus.emit_object_added(objectPath.c_str());
+            published = true;
+        }
+    }
+
     /**
      * @brief Deserialize the dump entry attributes from a file.
      *
@@ -153,6 +171,13 @@ class Entry : public EntryIfaces
     virtual void deserialize(const std::filesystem::path& dumpPath);
 
   protected:
+    PersistenceResult lastPersistenceResult = PersistenceResult::durable;
+    bool offloadNeedsConfirmation = false;
+    bool offloadActionPending = false;
+    bool restoredMetadataSafe = true;
+    /** @brief Return a named property error on current generated callbacks. */
+    [[noreturn]] static void throwPropertyUnavailable(const char* reason);
+
     /** @brief This entry's parent */
     Manager& parent;
 
@@ -161,6 +186,10 @@ class Entry : public EntryIfaces
 
     /** @Dump file name */
     std::filesystem::path file;
+
+    sdbusplus::bus_t& entryBus;
+    std::string objectPath;
+    bool published = false;
 
   private:
     /** @brief Closes the file descriptor and removes the corresponding event
