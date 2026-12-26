@@ -14,6 +14,7 @@
 #include <sdbusplus/server/manager.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -34,6 +35,30 @@ constexpr auto resourceType = "com.ibm.Dump.Create.DumpType.Resource";
 constexpr auto systemType = "com.ibm.Dump.Create.DumpType.System";
 constexpr auto notStarted =
     "xyz.openbmc_project.Common.Progress.OperationStatus.NotStarted";
+
+struct InotifyUsage
+{
+    size_t instances = 0;
+    size_t watches = 0;
+};
+
+// Distinguish the per-user instance limit from individual directory watches.
+InotifyUsage inotifyUsage()
+{
+    InotifyUsage usage;
+    for (const auto& fd : std::filesystem::directory_iterator("/proc/self/fd"))
+    {
+        if (std::filesystem::read_symlink(fd.path()) != "anon_inode:inotify")
+            continue;
+        ++usage.instances;
+        std::ifstream info("/proc/self/fdinfo" / fd.path().filename());
+        EXPECT_TRUE(info.is_open());
+        for (std::string line; std::getline(info, line);)
+            if (line.starts_with("inotify wd:"))
+                ++usage.watches;
+    }
+    return usage;
+}
 
 class TestManager : public Manager
 {
@@ -363,6 +388,107 @@ TEST_F(Entries, PersistenceFailureRetainsPendingStateAndCanRetry)
     storage::writeJson(metadata, previous);
     // A duplicate final-file close is a legitimate replay after IO recovery.
     std::ofstream(file, std::ios::app).close();
+    pump();
+    EXPECT_EQ(current->at(id).status(), State::Completed);
+}
+
+TEST_F(Entries, HistoricalDirectoriesDoNotConsumeInotifyInstances)
+{
+    // Include both legacy artifacts and directories without a usable record.
+    constexpr uint32_t completed = 130;
+    for (uint32_t index = 1; index <= 1139; ++index)
+    {
+        const auto id = SYSTEM_DUMP_ID_PREFIX | index;
+        std::filesystem::create_directory(root / std::format("{:08X}", id));
+        if (index <= completed)
+            artifact(id, false);
+    }
+    const auto before = inotifyUsage();
+    auto restored = manager();
+    ASSERT_EQ(restored->count(), completed);
+    EXPECT_EQ(storage::readHighWater(root), 1139);
+    EXPECT_EQ(inotifyUsage().watches, before.watches);
+    EXPECT_EQ(inotifyUsage().instances, before.instances);
+}
+
+TEST_F(Entries, PendingEntriesShareInotifyAndReleaseWatches)
+{
+    const auto before = inotifyUsage();
+    auto current = manager();
+    const auto system = create(*current, staged(false));
+    const auto resource = create(*current, staged());
+    current.reset();
+    auto restored = manager();
+    const auto active = inotifyUsage();
+    EXPECT_EQ(active.instances, before.instances + 1);
+    EXPECT_EQ(active.watches, before.watches + 2);
+
+    artifact(system, false);
+    pump();
+    ASSERT_EQ(restored->at(system).status(), State::Completed);
+    EXPECT_EQ(inotifyUsage().watches, before.watches + 1);
+    restored->at(resource).status(State::Failed);
+    EXPECT_EQ(inotifyUsage().watches, before.watches);
+    restored->at(resource).status(State::InProgress);
+    EXPECT_EQ(inotifyUsage().watches, before.watches + 1);
+    restored->at(resource).delete_();
+    EXPECT_EQ(inotifyUsage().watches, before.watches);
+}
+
+TEST_F(Entries, LargePendingRestoreScansBeyondTheFirstWatchBatch)
+{
+    // Model a backlog larger than the BMC's soft limit of 1024 open files.
+    constexpr uint32_t pending = 1139;
+    auto current = manager();
+    const auto first = create(*current, staged(false));
+    current.reset();
+    auto record = storage::readJson(
+        root / std::format("{:08X}", first) / ".preserve" / OP_SERIAL_FILE);
+    for (uint32_t index = 1; index < pending; ++index)
+    {
+        const auto id = first + index;
+        record["dumpId"] = id;
+        const auto directory = root / std::format("{:08X}", id) / ".preserve";
+        std::filesystem::create_directories(directory);
+        std::ofstream(directory / OP_SERIAL_FILE) << record;
+    }
+
+    const auto before = inotifyUsage();
+    auto restored = manager();
+    ASSERT_EQ(restored->count(), pending);
+    const auto initial = inotifyUsage();
+    EXPECT_EQ(initial.instances, before.instances + 1);
+    EXPECT_GT(initial.watches, before.watches);
+    EXPECT_LT(initial.watches, before.watches + 1024);
+
+    // The last reservation has no watch yet. Its only publication must be
+    // picked up by the next periodic scan, without a second close event.
+    const auto last = first + pending - 1;
+    artifact(last, false);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (restored->at(last).status() != State::Completed &&
+           std::chrono::steady_clock::now() < deadline)
+        ASSERT_GE(sd_event_run(event.get(), 100000), 0);
+    EXPECT_EQ(restored->at(last).status(), State::Completed);
+    EXPECT_EQ(inotifyUsage().instances, initial.instances);
+    EXPECT_GT(inotifyUsage().watches, initial.watches);
+}
+
+TEST_F(Entries, ReplacedReservationStillReceivesAtomicPublication)
+{
+    auto current = manager();
+    const auto id = create(*current, staged());
+    const auto text = std::format("{:08X}", id);
+    const auto directory = root / text;
+    std::filesystem::rename(directory, root / "old");
+    std::filesystem::create_directory(directory);
+    std::filesystem::rename(root / "old/.preserve", directory / ".preserve");
+    pump();
+    std::ofstream(root / "staging") << "ready";
+    std::filesystem::rename(
+        root / "staging",
+        directory / ("RSCDUMP.SERIAL." + text + ".20261115123456"));
     pump();
     EXPECT_EQ(current->at(id).status(), State::Completed);
 }

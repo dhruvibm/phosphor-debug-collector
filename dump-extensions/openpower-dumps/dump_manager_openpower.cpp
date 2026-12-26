@@ -4,9 +4,6 @@
 #include "entry_storage.hpp"
 #include "openpower_dump_entry.hpp"
 
-#include <sys/epoll.h>
-#include <sys/inotify.h>
-
 #include <phosphor-logging/lg2.hpp>
 
 #include <format>
@@ -22,9 +19,10 @@ const sdbusplus::vtable_t collectionVtable[] = {
     SD_BUS_SIGNAL("Requested", "o", 0),
     SD_BUS_VTABLE_END,
 };
-constexpr uint32_t watchMask = IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO |
-                               IN_DELETE_SELF | IN_MOVE_SELF | IN_Q_OVERFLOW;
 constexpr uint64_t retryInterval = 5 * 1000000;
+// sd-event can hold a directory FD for each new watch until the next event
+// loop iteration. Limit that transient cost when restoring a large backlog.
+constexpr size_t watchesPerPass = 64;
 } // namespace
 
 Manager::Manager(sdbusplus::bus_t& bus, const phosphor::dump::EventPtr& event,
@@ -33,9 +31,7 @@ Manager::Manager(sdbusplus::bus_t& bus, const phosphor::dump::EventPtr& event,
     OpDumpIfaces(bus, path), phosphor::dump::Manager(bus, path, baseEntryPath),
     collectionInterface(bus, path, collectionInterfaceName, collectionVtable,
                         this),
-    eventLoop(sd_event_ref(event.get())), dumpRoot(filePath),
-    dumpWatch(eventLoop, IN_NONBLOCK, watchMask, EPOLLIN, dumpRoot,
-              [this](const UserMap& events) { observe(events); })
+    eventLoop(sd_event_ref(event.get())), dumpRoot(filePath)
 {
     collectionInterface.emit_added();
 }
@@ -71,76 +67,19 @@ void Manager::scheduleRetry()
         throw std::runtime_error("cannot schedule dump reconciliation");
 }
 
-void Manager::observe(const UserMap& events)
-{
-    for (const auto& [path, mask] : events)
-    {
-        try
-        {
-            if ((mask & (IN_DELETE_SELF | IN_MOVE_SELF)) != 0U)
-                staleWatches.insert(path);
-            else if ((mask & IN_Q_OVERFLOW) != 0U)
-                reconcile();
-            else if (storage::parseEntryId(path.filename().string()) &&
-                     std::filesystem::is_directory(
-                         std::filesystem::symlink_status(path)))
-                watchDirectory(path);
-            else if ((mask & (IN_CLOSE_WRITE | IN_MOVED_TO)) != 0U)
-                updateEntry(path);
-        }
-        catch (const std::exception& error)
-        {
-            lg2::error("Dump event retained for retry: {PATH}: {ERROR}", "PATH",
-                       path, "ERROR", error);
-        }
-    }
-}
-
-void Manager::watchDirectory(const std::filesystem::path& directory)
-{
-    if (directory.parent_path() != dumpRoot ||
-        !storage::parseEntryId(directory.filename().string()))
-        return;
-    if (!childWatchMap.contains(directory))
-    {
-        auto watch = std::make_unique<Watch>(
-            eventLoop, IN_NONBLOCK, watchMask, EPOLLIN, directory,
-            [this](const UserMap& events) { observe(events); });
-        childWatchMap.emplace(directory, std::move(watch));
-    }
-    // Installing the watch before scanning closes the create/publish race.
-    if (const auto file = storage::findDumpFile(directory))
-        updateEntry(file->path);
-}
-
 void Manager::reconcile()
 {
-    try
+    // Scan every pending reservation, even if its watch must wait for a
+    // later pass. Directory discovery alone cannot authorize a new dump.
+    size_t added = 0;
+    for (const auto& [id, entry] : entries)
     {
-        for (const auto& path : staleWatches)
-            childWatchMap.erase(path);
-        staleWatches.clear();
-        for (const auto& item : std::filesystem::directory_iterator(dumpRoot))
+        if (auto* local = dynamic_cast<openpower::dump::Entry*>(entry.get()))
         {
-            if (storage::parseEntryId(item.path().filename().string()) &&
-                std::filesystem::is_directory(item.symlink_status()))
-            {
-                try
-                {
-                    watchDirectory(item.path());
-                }
-                catch (const std::exception& error)
-                {
-                    lg2::error(
-                        "Cannot reconcile dump directory {PATH}: {ERROR}",
-                        "PATH", item.path(), "ERROR", error);
-                }
-            }
+            auto* loop = added < watchesPerPass ? eventLoop.get() : nullptr;
+            if (local->reconcile(loop))
+                ++added;
         }
-    }
-    catch (const std::exception& error)
-    {
-        lg2::error("Cannot reconcile OpenPOWER dumps: {ERROR}", "ERROR", error);
     }
 }
 
@@ -195,18 +134,7 @@ sdbusplus::object_path Manager::createDump(
         const auto [position, inserted] = entries.emplace(id, std::move(entry));
         if (!inserted)
             throw std::runtime_error("dump identifier is already registered");
-        // Failure to install a watch must not turn a durable, registered entry
-        // into a caller-visible allocation failure. Periodic reconciliation
-        // retries.
-        try
-        {
-            watchDirectory(directory);
-        }
-        catch (const std::exception& error)
-        {
-            lg2::error("Cannot watch new dump directory: {ERROR}", "ERROR",
-                       error);
-        }
+        local->reconcile(eventLoop.get());
         position->second->publish();
         if (position->second->status() ==
             phosphor::dump::OperationStatus::InProgress)
@@ -239,26 +167,6 @@ sdbusplus::object_path Manager::createDump(
         lg2::error("Cannot register dump: {ERROR}", "ERROR", error);
         throw sdbusplus::xyz::openbmc_project::Common::Error::Unavailable{};
     }
-}
-
-void Manager::updateEntry(const std::filesystem::path& fullPath)
-{
-    if (fullPath.parent_path().parent_path() != dumpRoot)
-        return;
-    const auto details = storage::parseDumpFile(fullPath);
-    if (!details)
-        return;
-    const auto position = entries.find(details->id);
-    // Final-file arrival never allocates or correlates a different request.
-    if (position == entries.end())
-        return;
-    auto* entry = dynamic_cast<openpower::dump::Entry*>(position->second.get());
-    if (!entry)
-        throw std::runtime_error("dump is not a local entry");
-    const auto only = storage::findDumpFile(fullPath.parent_path());
-    if (!only || only->path != fullPath)
-        return;
-    entry->update(details->timestamp, details->size, details->path);
 }
 
 void Manager::restore()
@@ -300,8 +208,7 @@ void Manager::restore()
                                    details->path);
                 local->serialize();
             }
-            else if (details && entry->status() !=
-                                    phosphor::dump::OperationStatus::Completed)
+            else if (details && local->awaitingFile())
             {
                 try
                 {
