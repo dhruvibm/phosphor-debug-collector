@@ -5,6 +5,7 @@
 #include "entry_storage.hpp"
 
 #include <fcntl.h>
+#include <sys/inotify.h>
 #include <unistd.h>
 
 #include <phosphor-logging/elog.hpp>
@@ -134,10 +135,90 @@ phosphor::dump::OperationStatus Entry::status(OperationStatus value)
         throwPropertyUnavailable("The local dump state could not be committed");
     const auto updated = phosphor::dump::EntryIfaces::status(value);
     stateNeedsConfirmation = result == PersistenceResult::durabilityUnknown;
+    updateWatch(entryBus.get_event());
     if (stateNeedsConfirmation)
         throwPropertyUnavailable(
             "Dump state replaced; durability unconfirmed, retry");
     return updated;
+}
+
+bool Entry::awaitingFile() const
+{
+    return status() == OperationStatus::NotStarted ||
+           status() == OperationStatus::InProgress;
+}
+
+void Entry::updateWatch(sd_event* event)
+{
+    if (!awaitingFile())
+    {
+        fileWatch.reset();
+        return;
+    }
+    if (fileWatch || !event)
+        return;
+
+    // sd-event shares the inotify instance across pending reservations.
+    // The source belongs to this entry and is released on deletion as well.
+    sd_event_source* source = nullptr;
+    const auto result = sd_event_add_inotify(
+        event, &source, directory.c_str(),
+        IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF |
+            IN_ONLYDIR | IN_DONT_FOLLOW,
+        [](sd_event_source* source, const inotify_event* change, void* data) {
+            auto& entry = *static_cast<Entry*>(data);
+            if (change->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED))
+            {
+                auto* loop = sd_event_source_get_event(source);
+                entry.fileWatch.reset();
+                entry.reconcile(loop);
+            }
+            else if (change->mask & IN_Q_OVERFLOW)
+                entry.checkPublication();
+            else if (change->len && !(change->mask & IN_ISDIR))
+                entry.checkPublication(change->name);
+            return 0;
+        },
+        this);
+    if (result < 0)
+    {
+        // A watch failure must not block scanning or fail a durable request.
+        lg2::error("Cannot watch dump directory {PATH}: {ERROR}", "PATH",
+                   directory, "ERROR", -result);
+        return;
+    }
+    fileWatch.reset(source);
+}
+
+void Entry::checkPublication(const char* name)
+{
+    try
+    {
+        const auto details = storage::findDumpFile(directory);
+        if (details && details->id == id &&
+            (!name || details->path.filename() == name))
+            update(details->timestamp, details->size, details->path);
+    }
+    catch (const std::exception& error)
+    {
+        lg2::error("Pending dump retained for retry: {PATH}: {ERROR}", "PATH",
+                   directory, "ERROR", error);
+    }
+}
+
+bool Entry::reconcile(sd_event* event)
+{
+    if (!awaitingFile())
+        return false;
+    std::error_code error;
+    if (!std::filesystem::is_directory(
+            std::filesystem::symlink_status(directory, error)))
+        return false;
+    // Arm before scanning so a file arriving during recovery is not missed.
+    const bool watching = bool(fileWatch);
+    updateWatch(event);
+    checkPublication();
+    return !watching && fileWatch;
 }
 
 void Entry::delete_()
@@ -274,6 +355,7 @@ void Entry::applyFile(uint64_t timeStamp, uint64_t fileSize,
     prepareCompletion();
     // Readiness is the final externally visible transition.
     phosphor::dump::EntryIfaces::status(OperationStatus::Completed, !published);
+    fileWatch.reset();
 }
 
 void Entry::update(uint64_t timeStamp, uint64_t fileSize,

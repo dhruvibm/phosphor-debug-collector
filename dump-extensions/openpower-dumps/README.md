@@ -47,12 +47,20 @@ retain the prior live state and are retried by close/move events and periodic
 reconciliation. Repeated events for the same committed artifact are idempotent;
 a different artifact cannot silently replace an already completed entry.
 
-Startup restores pending and completed entries, installs watches for existing
-directories, scans after watch installation and announces fully initialized
-objects once. Corrupt records or mismatching committed files remain on disk for
-reconciliation. PDC never deletes ODC's raw staged copy. The final producer name
-and close/move publication convention are readiness inputs; this does not prove
-PLDM transfer completion or qualify HMC consumption.
+Startup restores pending and completed entries and announces fully initialized
+objects once. Only registered NotStarted and InProgress entries watch for file
+publication. They share an inotify instance through sd-event. Completion,
+failure, abort or deletion releases the entry's watch. Retrying a failed or
+aborted entry re-arms it.
+
+Recovery adds up to 64 new watches per pass to bound temporary directory
+descriptors. It scans every pending directory after attempting to arm its
+watch, including those still waiting for a watch. The five-second retry
+therefore also covers missed events and watch setup failures. Corrupt records
+or mismatching committed files remain on disk. PDC never deletes ODC's raw
+staged copy. The final producer name and close/move publication convention are
+readiness inputs. They do not prove PLDM transfer completion or qualify HMC
+consumption.
 
 Explicit local deletion removes the reservation directory, syncs its parent and
 only then removes the object. Ordinary permission failures are checked before

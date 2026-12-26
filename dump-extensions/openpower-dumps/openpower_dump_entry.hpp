@@ -3,6 +3,8 @@
 #include "dump_entry.hpp"
 #include "op_dump_consts.hpp"
 
+#include <systemd/sd-event.h>
+
 #include <com/ibm/Dump/Create/common.hpp>
 #include <com/ibm/Dump/Entry/Hardware/server.hpp>
 #include <com/ibm/Dump/Entry/Hostboot/server.hpp>
@@ -15,6 +17,7 @@
 #include <xyz/openbmc_project/Dump/Entry/System/server.hpp>
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -109,6 +112,14 @@ class Entry : public virtual phosphor::dump::Entry, public PELIDIntf
         directory = std::move(directoryValue);
     }
 
+    /** @brief Only active and staged reservations can receive a dump. */
+    bool awaitingFile() const;
+
+    /** @brief Check for a missed publication, arming a watch first when
+     *         an event loop is supplied. Returns true for a new watch.
+     */
+    bool reconcile(sd_event* event);
+
     /** @brief Commit the file and all metadata before publishing Completed. */
     void update(uint64_t timeStamp, uint64_t fileSize,
                 const std::filesystem::path& filePath);
@@ -140,6 +151,10 @@ class Entry : public virtual phosphor::dump::Entry, public PELIDIntf
     virtual void prepareCompletion() {}
 
   private:
+    std::unique_ptr<sd_event_source, decltype(&sd_event_source_unref)>
+        fileWatch{nullptr, sd_event_source_unref};
+    void updateWatch(sd_event* event);
+    void checkPublication(const char* name = nullptr);
     bool stateNeedsConfirmation = false;
     std::filesystem::path directory;
     bool recordRestored = false;

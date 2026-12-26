@@ -23,7 +23,11 @@ unit_files = []
 
 # Checking dependency external library
 
-libsystemd = dependency('libsystemd', version: '>=221')
+# OpenPOWER reservations use sd_event_add_inotify().
+libsystemd = dependency(
+    'libsystemd',
+    version: get_option('openpower-dumps-extension').allowed() ? '>=239' : '>=221',
+)
 
 sdbusplus_dep = dependency('sdbusplus')
 sdbusplusplus_prog = find_program('sdbus++')
